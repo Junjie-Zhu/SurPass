@@ -5,3 +5,6 @@ logs/
 outputs/
 
 tmp*
+/data/
+*.egg-info/
+.pytest_cache/

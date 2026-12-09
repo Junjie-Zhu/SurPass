@@ -1,0 +1,10 @@
+name: beckmann
+noise_scale: 1.0
+anchor_min: 0.8  # Training anchors U[anchor_min, 1]. Set 1 for the clean-boundary BTM.
+read_anchor: 0.9
+time_mean: 0.0  # Logit-normal interpolation time, never provided to the network.
+time_std: 1.0
+transport_weight: 1.0
+endpoint_weight: 1.0
+adaptive_power: 0.5
+adaptive_epsilon: 0.001

@@ -1,0 +1,94 @@
+"""Split connected groups of structures sharing a sequence (or an external sequence cluster)."""
+
+import argparse
+import json
+import os
+import random
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+from src.data.sequence import sequence_key
+
+
+def split_records(records, root, val_fraction=0.01, seed=42, clusters=None):
+    parents = list(range(len(records)))
+
+    def find(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    owners = {}
+    for i, record in enumerate(records):
+        with np.load(root / record["path"], allow_pickle=False) as archive:
+            keys = [sequence_key(sequence) for sequence in archive["sequences"].tolist()]
+        if clusters is not None:
+            missing = set(keys) - clusters.keys()
+            if missing:
+                raise ValueError(f"Cluster table is missing {len(missing)} sequences in {record['id']}")
+            keys = [clusters[key] for key in keys]
+        # All NMR models / conformers from one source remain in one split.
+        keys = ["sequence:" + key for key in keys] + ["source:" + record.get("source", record["id"])]
+        for key in keys:
+            if key in owners:
+                parents[find(i)] = find(owners[key])
+            else:
+                owners[key] = i
+    groups = defaultdict(list)
+    for i in range(len(records)):
+        groups[find(i)].append(i)
+    groups = list(groups.values())
+    if len(groups) < 2:
+        raise ValueError("All structures form one connected sequence group; provide a separate validation dataset")
+    random.Random(seed).shuffle(groups)
+    target, count, val_indices = max(1, round(len(records) * val_fraction)), 0, set()
+    for group in groups[:-1]:
+        if count >= target:
+            break
+        val_indices.update(group)
+        count += len(group)
+    train = [r for i, r in enumerate(records) if i not in val_indices]
+    val = [r for i, r in enumerate(records) if i in val_indices]
+    return train, val, len(groups)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--output", type=Path, help="Default: next to the manifest")
+    parser.add_argument("--val-fraction", type=float, default=0.01)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--clusters", type=Path, help="Optional MMseqs representative<TAB>member table; IDs from sequences.fasta")
+    args = parser.parse_args(argv)
+    if not 0 < args.val_fraction < 1:
+        parser.error("--val-fraction must be between 0 and 1")
+    records = [json.loads(line) for line in args.manifest.read_text().splitlines() if line.strip()]
+    clusters = None
+    if args.clusters:
+        clusters = {}
+        for line in args.clusters.read_text().splitlines():
+            if line.strip():
+                representative, member = line.split()
+                if member in clusters and clusters[member] != representative:
+                    raise ValueError(f"Conflicting clusters for {member}")
+                clusters[member] = representative
+                clusters.setdefault(representative, representative)
+    train, val, groups = split_records(records, args.manifest.parent, args.val_fraction, args.seed, clusters)
+    output = args.output or args.manifest.parent
+    output.mkdir(parents=True, exist_ok=True)
+    for name, rows in [("train", train), ("val", val)]:
+        normalized = [{**r, "path": os.path.relpath((args.manifest.parent / r["path"]).resolve(), output.resolve())}
+                      for r in rows]
+        (output / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in normalized))
+    summary = {"train": len(train), "val": len(val), "groups": groups, "seed": args.seed,
+               "grouping": "external_clusters" if clusters else "exact_sequence",
+               "val_fraction_requested": args.val_fraction}
+    (output / "split_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary))
+
+
+if __name__ == "__main__":
+    main()
