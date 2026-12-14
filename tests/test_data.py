@@ -92,7 +92,7 @@ def test_prepare_split_dataset_and_embeddings(tmp_path):
         write_ca(source / f"{i}.cif", sequences, np.arange(length * 3).reshape(length, 3))
         for sequence in sequences:
             np.save(embeddings / f"{sequence_key(sequence)}.npy", np.arange(len(sequence) * 5).reshape(len(sequence), 5))
-    prepare(["--input", str(source), "--output", str(output), "--workers", "1"])
+    prepare(["--input", str(source), "--output", str(output), "--workers", "1", "--structure-backend", "legacy"])
     split(["--manifest", str(output / "manifest.jsonl"), "--val-fraction", "0.25"])
     train = [json.loads(line) for line in (output / "train.jsonl").read_text().splitlines()]
     val = [json.loads(line) for line in (output / "val.jsonl").read_text().splitlines()]
@@ -167,5 +167,5 @@ def test_invalid_structure_is_recorded(tmp_path):
     bad = tmp_path / "bad.pdb"
     bad.write_text("END\n")
     with pytest.raises(SystemExit, match="No usable"):
-        prepare(["--input", str(bad), "--output", str(tmp_path / "out"), "--workers", "1"])
+        prepare(["--input", str(bad), "--output", str(tmp_path / "out"), "--workers", "1", "--structure-backend", "legacy"])
     assert "No model" in (tmp_path / "out" / "errors.jsonl").read_text()

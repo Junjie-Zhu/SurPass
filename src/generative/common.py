@@ -17,8 +17,21 @@ def masked_mse(prediction, target, mask):
     return error / (3 * mask.sum(-1)).clamp_min(1)
 
 
-def adaptive_loss(prediction, target, mask, power, epsilon):
+def weighted_mean(values, weights=None):
+    if weights is None:
+        return values.mean()
+    weights = weights.to(values)
+    return (values * weights).sum() / weights.sum().clamp_min(1e-8)
+
+
+def cache_sequence(model, features):
+    if hasattr(model, 'encode'):
+        return {**features, '_sequence_encoding': model.encode(features)}
+    return features
+
+
+def adaptive_loss(prediction, target, mask, power, epsilon, sample_weights=None):
     """Per-coordinate normalization makes variable crop lengths comparable."""
     error = masked_mse(prediction, target, mask)
     weight = (error.detach() + epsilon).pow(-power)
-    return (error * weight).mean()
+    return weighted_mean(error * weight, sample_weights)

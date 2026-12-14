@@ -27,7 +27,7 @@ def test_prepare_train_resume_and_fasta_inference(tmp_path, method):
     raw.mkdir()
     for i, sequences in enumerate([["ACDE", "FGHI"], ["KLMNP"], ["QRSTVW"], ["WYACD"]]):
         write_ca(raw / f"{i}.cif", sequences, np.random.default_rng(i).normal(size=(sum(map(len, sequences)), 3)) * 10)
-    prepare(["--input", str(raw), "--output", str(tmp_path / "data"), "--workers", "1"])
+    prepare(["--input", str(raw), "--output", str(tmp_path / "data"), "--workers", "1", "--structure-backend", "legacy"])
     split(["--manifest", str(tmp_path / "data" / "manifest.jsonl"), "--val-fraction", "0.25"])
     config = tiny_config(tmp_path, method)
     train(config)
@@ -49,11 +49,20 @@ def test_prepare_train_resume_and_fasta_inference(tmp_path, method):
     fasta.write_text(">mono\nACDE\n>three_chains\nACDE:FGH:IKL\n")
     inference = load_config("inference", [f"checkpoint={tmp_path}/run/last.pt", f"fasta={fasta}",
         f"output_dir={tmp_path}/samples", "device=cpu", "num_samples=3", "batch_size=2",
-        f"steps={1 if method == 'beckmann' else 3}"])
+        f"steps={1 if method == 'beckmann' else 3}", 'write_contact_maps=true', 'attention_backend=sdpa'])
     infer(inference)
     paths = sorted((tmp_path / "samples").rglob("*.cif"))
     assert len(paths) == 6
+    maps = list((tmp_path / 'samples').rglob('ensemble_contacts.npz'))
+    assert len(maps) == 2
+    with np.load(maps[0]) as archive:
+        assert archive['num_samples'] == 3
+        assert np.all((archive['frequency'] >= 0) & (archive['frequency'] <= 1))
+    scores = list((tmp_path / 'samples').rglob('scores.json'))
+    assert len(scores) == 2
+    assert json.loads(scores[0].read_text())[0]['interaction_status'] == 'untrained_no_labels'
     assert json.loads((tmp_path / "samples" / "generation.json").read_text())["method"]["name"] == method
+    assert json.loads((tmp_path / 'samples' / 'generation.json').read_text())['attention_backend'] == 'sdpa'
 
 
 def test_config_rejects_misspelled_override():

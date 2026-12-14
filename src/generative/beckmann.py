@@ -9,6 +9,7 @@ One-step inference evaluates T(z; sequence, read_anchor).
 import torch
 
 from src.generative.common import adaptive_loss, center, gaussian_like
+from src.model.attention import exact_attention
 
 
 class BeckmannMap:
@@ -27,6 +28,11 @@ class BeckmannMap:
         self.adaptive_power, self.adaptive_epsilon = adaptive_power, adaptive_epsilon
 
     def loss(self, model, batch):
+        # JVP targets and their matching predictions must use the same arithmetic.
+        with exact_attention():
+            return self._loss(model, batch)
+
+    def _loss(self, model, batch):
         clean, mask = batch["coords"], batch["mask"]
         noise = gaussian_like(clean, mask, self.noise_scale)
         time = (torch.randn(len(clean), device=clean.device) * self.time_std + self.time_mean).sigmoid()
@@ -46,8 +52,10 @@ class BeckmannMap:
                   if isinstance(value, torch.Tensor)}
         prediction = model(paired, torch.cat([xt, endpoint_input], 0), torch.cat([anchor, anchor], 0))
         transport_prediction, endpoint_prediction = prediction.chunk(2, 0)
-        transport = adaptive_loss(transport_prediction, target, mask, self.adaptive_power, self.adaptive_epsilon)
-        endpoint = adaptive_loss(endpoint_prediction, clean, mask, self.adaptive_power, self.adaptive_epsilon)
+        transport = adaptive_loss(transport_prediction, target, mask, self.adaptive_power, self.adaptive_epsilon,
+                                  batch.get('structure_weight'))
+        endpoint = adaptive_loss(endpoint_prediction, clean, mask, self.adaptive_power, self.adaptive_epsilon,
+                                 batch.get('structure_weight'))
         loss = self.transport_weight * transport + self.endpoint_weight * endpoint
         return loss, {"transport": transport.detach(), "endpoint": endpoint.detach()}
 

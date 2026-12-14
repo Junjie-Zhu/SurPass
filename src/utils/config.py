@@ -29,6 +29,9 @@ def load_config(name, argv=None):
             parser.error("generative must be flow_matching or beckmann")
         config.generative = OmegaConf.load(args.config.parent / "generative" / f"{method}.yaml")
     OmegaConf.set_struct(config, True)
+    if 'data' in config and 'source_weights' in config.data:
+        # Source names are user-defined; keep the rest of the recipe strict.
+        OmegaConf.set_struct(config.data.source_weights, False)
     config = OmegaConf.merge(config, OmegaConf.from_dotlist(overrides))
     OmegaConf.resolve(config)
     if args.print_config:

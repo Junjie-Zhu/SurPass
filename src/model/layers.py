@@ -1,10 +1,12 @@
-"""Dense IDPFold2-style adaptive normalization, gated attention, and SwiGLU."""
+"""Adaptive normalization, gated attention with selectable kernels, and SwiGLU."""
 
 import math
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from src.model.attention import attention, explicit_attention, resolve_backend, validate_backend
 
 
 def sinusoidal_embedding(value, dimension):
@@ -39,25 +41,59 @@ class AdaptiveGate(nn.Module):
 
 
 class GatedAttention(nn.Module):
-    def __init__(self, dimension, heads):
+    def __init__(self, dimension, heads, attention_backend='auto'):
         super().__init__()
         self.heads, self.head_dimension = heads, dimension // heads
+        self.attention_backend = validate_backend(attention_backend)
         self.qkv = nn.Linear(dimension, dimension * 3)
         self.q_norm, self.k_norm = nn.LayerNorm(dimension), nn.LayerNorm(dimension)
         self.gate = nn.Linear(dimension, dimension)
         self.output = nn.Linear(dimension, dimension)
 
-    def forward(self, tokens, bias, mask):
+    def forward(self, tokens, bias, mask, cross_chain=None):
         b, n, d = tokens.shape
         q, k, v = self.qkv(tokens).chunk(3, -1)
         q, k = self.q_norm(q), self.k_norm(k)
         q, k, v = [x.reshape(b, n, self.heads, self.head_dimension).transpose(1, 2) for x in (q, k, v)]
-        # Explicit attention supports exact forward-mode JVP on CPU and CUDA. No
-        # flash-attention custom derivative or higher-order gradient graph is needed.
-        logits = q @ k.transpose(-1, -2) / math.sqrt(self.head_dimension) + bias
-        logits = logits.masked_fill(~mask[:, None, None, :], -torch.finfo(logits.dtype).max)
-        attention = logits.float().softmax(-1).to(v.dtype)
-        update = (attention @ v).transpose(1, 2).reshape(b, n, d)
+        selection = mask[:, None, :].expand(-1, n, -1)
+        update = attention(q, k, v, bias, selection, self.attention_backend).transpose(1, 2).reshape(b, n, d)
+        return self.output(update * self.gate(tokens).sigmoid()) * mask[..., None]
+
+
+class ChainGatedAttention(GatedAttention):
+    """Independent intra/inter-chain attention with an inspectable per-head mixture.
+
+    A missing branch contributes zero. Registers belong to the intra branch;
+    neither chain IDs nor their ordering are embedded as absolute numbers.
+    """
+
+    def __init__(self, dimension, heads, attention_backend='auto'):
+        super().__init__(dimension, heads, attention_backend)
+        self.chain_gate = nn.Linear(dimension, heads)
+
+    def forward(self, tokens, bias, mask, cross_chain=None):
+        if cross_chain is None:
+            return super().forward(tokens, bias, mask)
+        b, n, d = tokens.shape
+        q, k, v = self.qkv(tokens).chunk(3, -1)
+        q, k = self.q_norm(q), self.k_norm(k)
+        q, k, v = [x.reshape(b, n, self.heads, self.head_dimension).transpose(1, 2) for x in (q, k, v)]
+        valid = mask[:, :, None] & mask[:, None, :]
+        selected_backend = resolve_backend(self.attention_backend, q)
+        # Share QK across branches on the explicit/BM path, as in the original code.
+        logits = (q @ k.transpose(-1, -2) / math.sqrt(self.head_dimension) + bias) if selected_backend == 'explicit' else None
+
+        def branch(selection):
+            selection = selection & valid
+            if selected_backend == 'explicit':
+                return explicit_attention(q, k, v, bias, selection, logits)
+            return attention(q, k, v, bias, selection, selected_backend)
+
+        gate = self.chain_gate(tokens).sigmoid().transpose(1, 2)[..., None]
+        # If no inter-chain keys exist, keep the full intra-chain signal.
+        gate = gate * (cross_chain & valid).any(-1)[:, None, :, None]
+        update = (1 - gate) * branch(~cross_chain) + gate * branch(cross_chain)
+        update = update.transpose(1, 2).reshape(b, n, d)
         return self.output(update * self.gate(tokens).sigmoid()) * mask[..., None]
 
 
@@ -73,17 +109,17 @@ class SwiGLU(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, dimension, condition_dimension, heads, expansion):
+    def __init__(self, dimension, condition_dimension, heads, expansion, chain_gated=False, attention_backend='auto'):
         super().__init__()
         self.attention_norm = AdaptiveLayerNorm(dimension, condition_dimension)
-        self.attention = GatedAttention(dimension, heads)
+        self.attention = (ChainGatedAttention if chain_gated else GatedAttention)(dimension, heads, attention_backend)
         self.attention_gate = AdaptiveGate(dimension, condition_dimension)
         self.transition_norm = AdaptiveLayerNorm(dimension, condition_dimension)
         self.transition = SwiGLU(dimension, expansion)
         self.transition_gate = AdaptiveGate(dimension, condition_dimension)
 
-    def forward(self, tokens, condition, bias, mask):
-        update = self.attention(self.attention_norm(tokens, condition), bias, mask)
+    def forward(self, tokens, condition, bias, mask, cross_chain=None):
+        update = self.attention(self.attention_norm(tokens, condition), bias, mask, cross_chain)
         tokens = tokens + self.attention_gate(update, condition)
         tokens = tokens + self.transition_gate(self.transition(self.transition_norm(tokens, condition)), condition)
         return tokens * mask[..., None]

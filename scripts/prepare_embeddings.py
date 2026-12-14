@@ -7,6 +7,7 @@ truncation. Multiple independent GPU jobs can use --shard / --num-shards.
 import argparse
 import fcntl
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -72,6 +73,13 @@ def encode_windowed(sequence, encode, window=1000, overlap=128):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    selection = argparse.ArgumentParser(add_help=False)
+    selection.add_argument('--backend', default='e1')
+    backend, rest = selection.parse_known_args(argv)
+    if backend.backend == 'e1':
+        from scripts.prepare_e1_embeddings import main as prepare_e1
+        return prepare_e1(rest)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fasta", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

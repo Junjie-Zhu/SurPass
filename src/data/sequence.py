@@ -90,3 +90,14 @@ def load_embeddings(sequences, chain_index, sequence_index, directory, dimension
     if not np.isfinite(result).all():
         raise ValueError("Nonfinite PLM embedding")
     return torch.from_numpy(result)
+
+
+def embedding_recipe(directory, expected_backend='e1'):
+    import json
+    path = Path(directory) / 'embedding_config.json'
+    if not path.exists():
+        raise ValueError(f'{path} is missing; prepare versioned embeddings before training/inference')
+    recipe = json.loads(path.read_text())
+    if recipe.get('backend') != expected_backend:
+        raise ValueError(f"Expected {expected_backend} embeddings, found {recipe.get('backend')}")
+    return recipe

@@ -1,6 +1,6 @@
 checkpoint: ./outputs/flow_matching/best.pt
 fasta: ./input.fasta
-embedding_dir: ./data/embeddings
+embedding_dir: ./data/embeddings_e1
 output_dir: ./outputs/samples
 device: auto
 seed: 42
@@ -9,3 +9,6 @@ batch_size: 4
 steps: null  # Automatic: FM 100 Euler steps; Beckmann 1 evaluation.
 use_ema: true
 output_format: cif
+score_samples: true
+write_contact_maps: false  # Dense empirical contact occupancy across generated samples.
+attention_backend: null  # Inherit checkpoint; optionally auto, flex, sdpa or explicit.

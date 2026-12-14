@@ -9,7 +9,14 @@ from pathlib import Path
 
 import numpy as np
 
-from src.data.sequence import sequence_key
+from src.data.sequence import sequence_key, clean_sequence
+
+
+def record_sequences(record, root):
+    if record.get('path'):
+        with np.load(Path(root) / record['path'], allow_pickle=False) as archive:
+            return archive['sequences'].tolist()
+    return [clean_sequence(s) for s in record['sequences']]
 
 
 def split_records(records, root, val_fraction=0.01, seed=42, clusters=None):
@@ -23,8 +30,7 @@ def split_records(records, root, val_fraction=0.01, seed=42, clusters=None):
 
     owners = {}
     for i, record in enumerate(records):
-        with np.load(root / record["path"], allow_pickle=False) as archive:
-            keys = [sequence_key(sequence) for sequence in archive["sequences"].tolist()]
+        keys = [sequence_key(sequence) for sequence in record_sequences(record, root)]
         if clusters is not None:
             missing = set(keys) - clusters.keys()
             if missing:
@@ -58,6 +64,8 @@ def split_records(records, root, val_fraction=0.01, seed=42, clusters=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument('--additional-manifest', type=Path, action='append', default=[],
+                        help='Split all structure/DDI/sequence sources together; repeat as needed')
     parser.add_argument("--output", type=Path, help="Default: next to the manifest")
     parser.add_argument("--val-fraction", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=42)
@@ -65,7 +73,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0 < args.val_fraction < 1:
         parser.error("--val-fraction must be between 0 and 1")
-    records = [json.loads(line) for line in args.manifest.read_text().splitlines() if line.strip()]
+    records = []
+    for manifest in [args.manifest, *args.additional_manifest]:
+        for line in manifest.read_text().splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get('path'):
+                row['path'] = str((manifest.parent / row['path']).resolve())
+            records.append(row)
+    if len({r['id'] for r in records}) != len(records):
+        raise ValueError('Manifest IDs must be unique across sources')
     clusters = None
     if args.clusters:
         clusters = {}
@@ -80,9 +98,10 @@ def main(argv=None):
     output = args.output or args.manifest.parent
     output.mkdir(parents=True, exist_ok=True)
     for name, rows in [("train", train), ("val", val)]:
-        normalized = [{**r, "path": os.path.relpath((args.manifest.parent / r["path"]).resolve(), output.resolve())}
-                      for r in rows]
+        normalized = [{**r, 'path': os.path.relpath(r['path'], output.resolve())} if r.get('path') else r for r in rows]
         (output / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in normalized))
+    sequences = {sequence_key(s): s for r in records for s in record_sequences(r, args.manifest.parent)}
+    (output / 'sequences.fasta').write_text(''.join(f'>{k}\n{s}\n' for k, s in sorted(sequences.items())))
     summary = {"train": len(train), "val": len(val), "groups": groups, "seed": args.seed,
                "grouping": "external_clusters" if clusters else "exact_sequence",
                "val_fraction_requested": args.val_fraction}

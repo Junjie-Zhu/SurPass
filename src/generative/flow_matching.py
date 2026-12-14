@@ -2,7 +2,7 @@
 
 import torch
 
-from src.generative.common import center, gaussian_like, masked_mse
+from src.generative.common import cache_sequence, center, gaussian_like, masked_mse, weighted_mean
 
 
 class FlowMatching:
@@ -33,13 +33,14 @@ class FlowMatching:
             error = masked_mse(prediction, clean - noise, mask)
         else:
             error = masked_mse(prediction, clean, mask) / ((1 - time).square() + 1e-5)
-        loss = error.mean()
+        loss = weighted_mean(error, batch.get('structure_weight'))
         return loss, {"flow": loss.detach()}
 
     @torch.no_grad()
     def sample(self, model, features, steps=100, generator=None):
         if steps < 1:
             raise ValueError("FM sampling steps must be positive")
+        features = cache_sequence(model, features)
         mask = features["mask"]
         shape = (*mask.shape, 3)
         prototype = torch.zeros(shape, device=mask.device)

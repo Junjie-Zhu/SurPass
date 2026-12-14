@@ -13,21 +13,31 @@ from torch.utils.data import DataLoader, DistributedSampler, Subset
 from tqdm.auto import tqdm
 
 from src.data.collate import collate_samples
-from src.data.dataset import StructureDataset
+from src.data.mixed import MixedDataset
+from src.data.validation import check_disjoint
+from src.data.sequence import embedding_recipe
+from src.data.sampling import SourceSampler
 from src.generative import build_generative
 from src.model.surpass import SurPass
+from src.objective import TrainingObjective
 from src.utils.config import load_config
 from src.utils.training import EMA, atomic_save, restore_rng, rng_state, seed_everything, setup_device, to_device
 
 
 def make_dataset(config, manifest, augment):
-    return StructureDataset(manifest, embedding_dir=config.data.embedding_dir, plm_dim=config.model.plm_dim,
+    additional = [config.data.get('ddi_manifest'), config.data.get('sequence_manifest')] if augment else []
+    return MixedDataset(manifest, additional_manifests=additional,
+                            sequence_max_length=config.data.get('sequence_max_length', 2048),
+                            embedding_dir=config.data.embedding_dir, plm_dim=config.model.plm_dim,
                             crop_size=config.data.crop_size, spatial_probability=config.data.spatial_probability,
                             center_jitter=config.data.center_jitter, augment=augment, seed=config.seed)
 
 
 def _check_resume(config, saved):
-    for key in ("model", "generative", "optimizer", "seed", "data"):
+    # Older v2 checkpoints predate the runtime backend setting; no weights changed.
+    config = {**config, 'model': {**config['model'], 'attention_backend': config['model'].get('attention_backend', 'auto')}}
+    saved = {**saved, 'model': {**saved['model'], 'attention_backend': saved['model'].get('attention_backend', 'auto')}}
+    for key in ("model", "generative", "optimizer", "seed", "data", "auxiliary"):
         if config[key] != saved[key]:
             raise ValueError(f"Resume requires unchanged {key} settings; use the checkpoint's config.yaml")
     for key in ("batch_size", "accumulate_grad_batches", "ema_decay", "precision", "gradient_clip"):
@@ -48,9 +58,13 @@ def run(config):
         print("Beckmann training uses float32 for the JVP and stopped targets.", flush=True)
     output = Path(config.output_dir)
     output.mkdir(parents=True, exist_ok=True)
+    plm_recipe = embedding_recipe(config.data.embedding_dir, config.data.get('embedding_backend', 'e1')) if config.model.plm_dim else None
     train_dataset = make_dataset(config, config.data.train_manifest, augment=True)
+    supervision = {f'{task}_labels': 0 for task in ('interaction', 'idr', 'interface', 'quality')}
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank,
                                        shuffle=True, seed=config.seed) if world_size > 1 else None
+    if config.data.get('source_weights'):
+        train_sampler = SourceSampler(train_dataset, dict(config.data.source_weights), config.seed, rank, world_size)
     loader_generator = torch.Generator()
     loader = DataLoader(train_dataset, batch_size=config.train.batch_size, sampler=train_sampler,
                         shuffle=train_sampler is None, num_workers=config.data.num_workers,
@@ -58,6 +72,8 @@ def run(config):
     validation = None
     if config.data.val_manifest:
         val_dataset = make_dataset(config, config.data.val_manifest, augment=False)
+        if config.data.get('check_sequence_overlap', True):
+            check_disjoint(train_dataset, val_dataset)
         # No repeated validation examples when the count is not divisible by world size.
         validation = DataLoader(Subset(val_dataset, list(range(rank, len(val_dataset), world_size))),
                                 batch_size=config.train.batch_size, num_workers=config.data.num_workers,
@@ -81,9 +97,11 @@ def run(config):
     resolved = OmegaConf.to_container(config, resolve=True)
     if config.resume:
         checkpoint = torch.load(config.resume, map_location="cpu", weights_only=False)
-        if checkpoint.get("format") != "surpass_ca_v1":
+        if checkpoint.get("format") != "surpass_ca_v2":
             raise ValueError("This checkpoint is not from the generative SurPass framework")
         _check_resume(resolved, checkpoint["config"])
+        if checkpoint.get('embedding_recipe') != plm_recipe:
+            raise ValueError('Resume requires the original embedding recipe')
         core.load_state_dict(checkpoint["model"])
         ema.model.load_state_dict(checkpoint["ema"])
         optimizer.load_state_dict(checkpoint["optimizer"])
@@ -93,12 +111,16 @@ def run(config):
         if len(states) != world_size:
             raise ValueError("Resume requires the original distributed world size")
         restore_rng(states[rank])
-    model = DistributedDataParallel(core, device_ids=[device.index] if device.type == "cuda" else None,
-                                    broadcast_buffers=False) if world_size > 1 else core
+        supervision = checkpoint.get('supervision', supervision)
+    objective = TrainingObjective(core, method, config.get('auxiliary'))
+    model = DistributedDataParallel(objective, device_ids=[device.index] if device.type == "cuda" else None,
+                                    broadcast_buffers=False, find_unused_parameters=True) if world_size > 1 else objective
+    validation_objective = TrainingObjective(ema.model, method, config.get('auxiliary'))
     if rank == 0:
         OmegaConf.save(config, output / "config.yaml")
         print(f"{config.generative.name}: {sum(p.numel() for p in core.parameters()):,} parameters; "
-              f"{len(train_dataset)} training models; device={device}; ranks={world_size}", flush=True)
+              f"{len(train_dataset)} training models; device={device}; ranks={world_size}; "
+              f"attention={core.attention_backend}" + (' (BM loss: explicit)' if is_beckmann else ''), flush=True)
     accumulate = config.train.accumulate_grad_batches
     for epoch in range(start_epoch, config.train.epochs):
         train_dataset.set_epoch(epoch)
@@ -108,6 +130,7 @@ def run(config):
         model.train()
         totals = torch.zeros(2, dtype=torch.float64, device=device)
         components = {}
+        label_counts = torch.zeros(len(supervision), dtype=torch.long, device=device)
         optimizer.zero_grad(set_to_none=True)
         progress = tqdm(loader, desc=f"Epoch {epoch + 1}/{config.train.epochs}", disable=rank != 0)
         for index, batch in enumerate(progress):
@@ -117,7 +140,7 @@ def run(config):
             sync_context = model.no_sync() if world_size > 1 and not update else nullcontext()
             with sync_context:
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=mixed_precision):
-                    loss, components = method.loss(model, batch)
+                    loss, components = model(batch)
                 if not torch.isfinite(loss):
                     raise FloatingPointError(f"Nonfinite loss at epoch {epoch}, batch {index}")
                 (loss / group_size).backward()
@@ -130,10 +153,16 @@ def run(config):
                 global_step += 1
             totals[0] += loss.detach().double() * len(batch["mask"])
             totals[1] += len(batch["mask"])
+            for position, key in enumerate(supervision):
+                label_counts[position] += components.get('labels_' + key.removesuffix('_labels'), 0)
             if rank == 0:
-                progress.set_postfix(loss=f"{loss.item():.4f}", **{k: f"{v.item():.4f}" for k, v in components.items()})
+                progress.set_postfix(loss=f"{loss.item():.4f}", **{k: f"{v.item():.4f}" for k, v in components.items()
+                                                                 if not k.startswith('labels_')})
         if world_size > 1:
             dist.all_reduce(totals)
+            dist.all_reduce(label_counts)
+        for key, count in zip(supervision, label_counts.tolist()):
+            supervision[key] += count
         train_loss = (totals[0] / totals[1]).item()
         val_loss = None
         if validation is not None:
@@ -146,7 +175,7 @@ def run(config):
                 for batch in validation:
                     batch = to_device(batch, device)
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=mixed_precision):
-                        loss, _ = method.loss(ema.model, batch)
+                        loss, _ = validation_objective(batch)
                     val_totals[0] += loss.double() * len(batch["mask"])
                     val_totals[1] += len(batch["mask"])
             restore_rng(state)
@@ -168,10 +197,10 @@ def run(config):
             with (output / "metrics.jsonl").open("a") as handle:
                 handle.write(json.dumps(metrics) + "\n")
             print(json.dumps(metrics), flush=True)
-            payload = {"format": "surpass_ca_v1", "config": resolved, "model": core.state_dict(),
+            payload = {"format": "surpass_ca_v2", "config": resolved, "model": core.state_dict(),
                        "ema": ema.model.state_dict(), "optimizer": optimizer.state_dict(),
                        "scheduler": scheduler.state_dict(), "epoch": epoch, "global_step": global_step,
-                       "best": best, "rng_states": states}
+                       "best": best, "rng_states": states, "supervision": supervision, 'embedding_recipe': plm_recipe}
             atomic_save(payload, output / "last.pt")
             if improved:
                 atomic_save(payload, output / "best.pt")

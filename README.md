@@ -1,325 +1,262 @@
 # SurPass
 
-SurPass generates **Cα-only protein structures from sequence and Gaussian noise**.
-Monomers and multimers with any number of protein chains use the same model,
-features, and training objective.
+SurPass generates **Cα protein conformations** with a sequence encoder and a
+coordinate decoder. Monomers and arbitrary protein multimers share the same model.
+The implementation uses PyTorch; protein language models run offline during
+embedding preparation. There is no ESMC fusion, EDM sampler, MLX backend, or
+all-atom output.
 
-The first framework provides two independently trained models:
-
-| Method | Network prediction | Training | Generation |
+| Method | Prediction | Training | Sampling |
 | --- | --- | --- | --- |
-| `flow_matching` | Velocity, or optionally clean coordinates | IDPFold2-style linear flow matching | Euler integration from noise to structure |
-| `beckmann` | Endpoint coordinates | Stopped-JVP transport loss + endpoint regression | One network evaluation from noise |
+| `flow_matching` | Velocity, or clean coordinates | Linear flow matching | Euler integration, default 100 steps |
+| `beckmann` | Endpoint coordinates | Stopped-JVP transport and endpoint losses | One network evaluation |
 
-Both use a single residue stream: sequence features + noisy coordinates →
-time-conditioned transformer blocks → three values per residue. The blocks retain
-IDPFold2's adaptive normalization, gated self-attention, dense SwiGLU transitions,
-Q/K normalization, and optional register tokens. Relative sequence positions and
-smooth noisy-coordinate distances provide attention biases; there is no evolving
-pair trunk. The distance bases are smooth so Beckmann's coordinate JVP includes
-the dependence of attention on geometry. This is a simplified implementation,
-not a checkpoint-compatible port of IDPFold2.
+The encoder processes amino-acid, position, chain-break, chemical and frozen
+**Profluent-E1-600m final-layer embeddings with unpaired MSA context**. The decoder
+combines its sequence latent with noisy coordinates and time (FM) or anchor (BM).
+Default depths are 4 encoder and 10 decoder blocks, width 768, 12 heads. Persistent
+latents are one-dimensional residue features. Relative-position/geometry biases
+and rank-32 projected attention-bias updates at decoder blocks 4 and 8 provide
+pair information without triangle updates or an evolving high-dimensional pair
+trunk. These are SurPass adaptations, not pretrained SimpleFold-compatible weights.
 
-The previous PPI contact/classification model, negative sampling, interface labels,
-PPI-specific benchmarks, force-field tables, and associated scripts/tests have
-been removed. Old caches and checkpoints must be rebuilt.
+The model adds separate intra/inter-chain attention with per-head mixture gates,
+symmetric residue-contact scores, explicit chemical contact channels, chain-pair
+interaction scores, optional residue IDR/interface scores, and a Cα lDDT quality
+head. See [the design report](docs/practical_model.md) for assumptions, limitations,
+and the proposed integration of sequence and structure supervision.
 
 ## Install
 
-Run commands from this repository's root. Python 3.11+ and PyTorch 2.5+ are required.
-Install the PyTorch build appropriate for your cluster before installing SurPass.
+Use **Python 3.12+** and install a suitable PyTorch build for your cluster first.
+AtomWorks 3.1.2 requires Python 3.12 and supplies its compatible Biotite dependency.
+E1 code is pinned to the revision used by the inspected SimpleFold2 implementation;
+its default weights revision is pinned separately by the embedding script.
 
 ```bash
-pip install -e '.[test]'
-# Optional ESM2 embedding environment:
-pip install fair-esm
+pip install -e '.[structure,e1,test]'
 ```
 
-ESMC is also supported through the current `esm` package. `fair-esm` and `esm`
-share the import name `esm`, so use separate embedding environments for them.
-Training and inference consume NumPy embeddings and do not need either PLM
-package. Core preparation uses Python/NumPy, without a graph framework or
-all-atom structure dependency.
+Only NumPy embeddings are read during training/inference, so those jobs do not
+need E1 installed. Frozen E1 extraction may require accepting its model access
+terms and authenticating with Hugging Face, or supplying a local model directory.
+The previous ESM2/ESMC extractors remain available for explicit ablations in
+separate environments, but are not used by the default recipe.
 
-## Prepare structures
+## Prepare structures and embeddings
 
 ```bash
 python -m scripts.prepare_dataset \
-  --input /path/to/pdb_or_cif_directory \
-  --output data/proteins --workers 16
-```
+  --input /path/to/pdb_mirror --output data/proteins --workers 16
 
-The input is one file or a directory searched recursively for PDB/mmCIF, including
-`.ent`, `.mmcif`, and gzip files. Each supplied coordinate model becomes one
-training system, with all its protein chains together. Non-protein chains,
-ligands, waters, and non-Cα atoms are discarded. The default uses the first model;
-`--all-models` prepares each NMR/ensemble model separately. No upper chain-count
-limit or PPI annotation is imposed. Supply biological assemblies when that is the
-intended training system: this script does not apply assembly operators to an
-asymmetric unit.
-
-Files produced:
-
-```text
-data/proteins/
-  manifest.jsonl       # One line per model: ID, cache path, source, model ID, counts.
-  sequences.fasta      # Unique chain sequences, named by SHA256(sequence).
-  errors.jsonl         # Failed inputs and their errors.
-  structures/*.npz    # Only the slim arrays listed below.
-```
-
-Each NPZ contains:
-
-| Array | Shape | Meaning |
-| --- | --- | --- |
-| `coords` | `[N,3]`, float32 | Observed protein Cα coordinates, Å |
-| `aatype` | `[N]`, uint8 | Index in `ACDEFGHIKLMNPQRSTVWYX` |
-| `chain_index` | `[N]`, int32 | Zero-based chain identifier |
-| `residue_index` | `[N]`, int32 | Sequence position, retaining numbering gaps |
-| `sequence_index` | `[N]`, int32 | Position in the cached chain sequence for PLM lookup |
-| `sequences` | `[C]`, strings | Chain sequences, including repeated homomer chains |
-| `chain_ids` | `[C]`, strings | Source chain labels |
-
-mmCIF uses label chain IDs and full `_entity_poly_seq` polymer sequences when
-available. Missing Cα positions have no coordinate row, but sequence positions
-and PLM lookup remain aligned. PDB uses the observed protein residue sequence,
-including residues that have other atoms but no Cα; it preserves author-numbering
-gaps separately and does not infer a full sequence from SEQRES. MSE maps to M;
-unsupported polymer residues map to X in mmCIF. PDB recognizes the standard
-residues plus MSE/SEC/PYL/ASX/GLX/UNK. Alternate Cα locations are resolved by highest
-occupancy, with blank/A preferred on ties. Caches are unpickled NumPy arrays;
-training never reparses structures or builds all-atom/pair-label caches.
-
-## Split and embed
-
-```bash
 python -m scripts.split_dataset \
   --manifest data/proteins/manifest.jsonl --val-fraction 0.01
 
 python -m scripts.prepare_embeddings \
-  --fasta data/proteins/sequences.fasta --output data/embeddings \
-  --backend esm2 --model esm2_t33_650M_UR50D --device cuda
+  --fasta data/proteins/sequences.fasta --output data/embeddings_e1 \
+  --msa-dir /path/to/local_a3m --device cuda
 ```
 
-The split writes `train.jsonl` and `val.jsonl`. Structures sharing **any exact
-chain sequence**, and conformers from the same input file, stay in the same
-connected group. This prevents exact-sequence leakage; it does not establish a
-sequence-identity benchmark. For homology-separated validation, cluster
-`sequences.fasta` externally and pass the MMseqs representative/member TSV:
+Preparation recursively finds PDB/mmCIF files, including `.ent` and gzip files.
+**AtomWorks is the default parser/assembly/sequence pipeline.** `--assembly first`
+builds the first available biological assembly, falling back to the supplied
+asymmetric unit if no assembly is defined. `--assembly all`, `--assembly asym`,
+or an explicit ID changes this. Use `asym` for already prepared AFDB/DDI complexes
+if their coordinates should be read as supplied. `--all-models` keeps all NMR
+models. Missing atoms are not imputed as coordinate targets. Only observed,
+finite, positive-occupancy protein Cα coordinates enter the slim NPZ caches;
+full polymer sequences and assembly-copy chain identities remain aligned.
+PDB insertion-code ambiguities are rejected with an instruction to use mmCIF.
 
-```bash
-mmseqs easy-cluster data/proteins/sequences.fasta data/seq_clusters tmp_mmseqs \
-  --min-seq-id 0.3 -c 0.8 --cov-mode 0
-python -m scripts.split_dataset --manifest data/proteins/manifest.jsonl \
-  --clusters data/seq_clusters_cluster.tsv --val-fraction 0.01
+The old parser is an explicit `--structure-backend legacy` option for regression
+tests/old data. It does not expand biological assemblies and is never selected
+as an automatic fallback. Rebuild caches with AtomWorks for production training.
+`errors.jsonl` records per-file preparation failures. Missing parser dependencies
+fail before processing starts.
+
+Outputs are `manifest.jsonl`, `structures/*.npz`, `sequences.fasta`, and
+`errors.jsonl`. Cached coordinates are Å; model computations are nm.
+`sequence_index` maps observed residues to the full chain sequence; `residue_index`
+preserves gaps. A missing Cα is absent from coordinate loss, not an IDR label.
+
+Supply local unpaired A3Ms as `<SHA256(sequence)>.a3m` or `.a3m.gz` under
+`--msa-dir`. FASTA record IDs in `sequences.fasta` already have these names. The
+first row must be the full query. E1 prepends selected homolog sequences and
+extracts only final-query residue embeddings using its official batch preparer.
+It neither pairs chain MSAs nor searches databases. Existing searches can be
+renamed/mapped to these sequence hashes.
+
+Default extraction uses windows of 4096 residues, overlap 256, up to 32 homologs,
+and a total budget of 16384 query/context tokens. Context selection is seeded and
+overlap embeddings are averaged. `--msa-mode provided` is strict: absent MSAs,
+MSAs without distinct homologs, and windows with no fitting context raise errors.
+Use `--msa-mode auto` for an explicitly allowed single-sequence fallback, or
+`--msa-mode single` for an ablation. More context costs GPU memory; adjust
+`--max-tokens`, `--max-homologs`, and `--window` to the available hardware.
+
+Extraction supports `--shard 0 --num-shards 4` (one distinct shard per GPU).
+Caches have shape `[L,1280]`, float16, plus per-sequence MSA fingerprints and a
+locked directory-wide extraction recipe. Changed MSA contents cannot silently
+reuse existing embeddings. Training/resume/inference check the extraction recipe.
+Use a new embedding directory when changing the model or context settings.
+Final-layer features avoid storing all 31 E1 hidden states; there is no learned
+layer mixture in this version. Overlapping windows differ from full-chain E1.
+
+## Mixed supervision and unset data sources
+
+`data.ddi_manifest` and `data.sequence_manifest` are **null by default**. No
+annotation database or DDI location has been selected, downloaded, or inferred.
+The manifest interface is ready for later choices. A structure record has a
+`path` to its prepared NPZ; a sequence-only record has `sequences` instead.
+Labels are optional and have independent masks.
+
+```json
+{"id":"pair_1","sequences":["ACDE","GHIK"],"source_kind":"sequence","interactions":[{"chains":[0,1],"label":1,"weight":1.0}],"idr_labels":[[null,1,1,null],null]}
 ```
 
-All sequences must appear in the supplied cluster table. Transitive groups can
-make the achieved validation fraction differ from the requested fraction. Inspect
-`split_summary.json`. If everything forms one group, provide an independent
-validation set or explicitly train with `data.val_manifest=null`.
+| Field | Convention |
+| --- | --- |
+| `interactions` | Explicit unordered chain pairs, zero-based; label in `[0,1]`, optional nonnegative reliability `weight` |
+| `idr_labels`, `interface_labels` | One full-sequence list per chain; `[0,1]` values, `null` for unknown sites or an unknown chain |
+| `structure_weight` | Nonnegative coordinate/contact/quality reliability; default 1 for structures, 0 for sequence-only or explicitly negative examples |
+| `source_kind` | User-defined sampler group, e.g. `structure`, `ddi_positive`, `ddi_negative`, `sequence` |
+| `source` | Optional individual structure/conformer lineage for grouping, not a database-wide name |
 
-Embeddings are stored once per unique sequence as
-`data/embeddings/<SHA256(sequence)>.npy`, shape `[sequence_length,D]`, float16.
-Only cropped residue rows are loaded and converted to float32 during training.
-The script handles long sequences with overlapping windows and averages overlaps;
-it never silently truncates a chain. Windowed embeddings differ from encoding the
-entire chain in one pass. Reuse the same PLM/window recipe at training and inference.
-A metadata file prevents mixing different extraction recipes in one directory.
-Existing sequence files are skipped on reruns.
+An artificial negative complex does **not** become a target unbound conformation.
+A monomer has no implied negative PPI label. Labels never enter the generator as
+inputs. Sequence-only examples have zero coordinate loss. Full-chain PPI labels
+are masked when either chain is cropped or incompletely resolved. Sequence-only
+examples retain complete chains and raise above `data.sequence_max_length` (2048
+by default); provide explicitly labeled domain sequences rather than silently
+reusing whole-protein labels after cropping.
 
-ESM2-650M gives `model.plm_dim=1280` (the default). For ESMC:
+**Split every source together before training**, including artificial negatives:
 
 ```bash
-# In a separate environment with `pip install esm`:
-python -m scripts.prepare_embeddings --fasta data/proteins/sequences.fasta \
-  --output data/embeddings_esmc --backend esmc --model biohub/ESMC-6B --device cuda
+python -m scripts.split_dataset \
+  --manifest data/proteins/manifest.jsonl \
+  --additional-manifest /chosen/ddi_manifest.jsonl \
+  --additional-manifest /chosen/sequence_manifest.jsonl \
+  --output data/joint --val-fraction 0.01
 ```
 
-Set `model.plm_dim` to the dimension printed by the embedding script, and point
-`data.embedding_dir` to that directory. A missing or mismatched embedding raises
-an error. To distribute extraction across GPU jobs, give each job a distinct
-`--shard 0` ... `--shard 3` with `--num-shards 4` and the same output directory.
+This produces combined `train.jsonl`, `val.jsonl`, and `sequences.fasta`. Train on
+the combined files with the additional source settings left null to avoid double
+loading. Exact chain sequences and conformers from one source stay in one split.
+For homology-separated validation supply `--clusters` with an MMseqs representative/
+member TSV covering all sequence hashes. Training rejects exact chain overlap
+between validation and all configured training sources. This check alone does
+not establish homology separation. Large connected groups can constrain splits.
 
-## Train
+By default, each manifest row is sampled uniformly. Optional
+`data.source_weights={structure:1,ddi_positive:1,ddi_negative:0.25,sequence:1}`
+assigns relative probability mass per source group and draws with replacement;
+only include groups present in the input. Omitted present groups receive mass 1.
+Group balancing is reproducible across epochs/ranks. Label reliability weights
+and structural weights are separate from source sampling probabilities.
+
+## Train and generate
 
 ```bash
-# IDPFold2-style flow matching:
 python -m src.train
-
-# Beckmann map, same backbone and dataset:
 python -m src.train generative=beckmann train.precision=float32
 
-# Multiple GPUs on one node:
-torchrun --standalone --nproc_per_node=4 -m src.train generative=beckmann \
-  train.precision=float32 train.batch_size=4
-```
+torchrun --standalone --nproc_per_node=4 -m src.train \
+  data.train_manifest=data/joint/train.jsonl data.val_manifest=data/joint/val.jsonl
 
-YAML files under `configs/` supply the complete recipe. Overrides are strict
-`key=value` arguments; `--config /path/to/train.yaml` selects another YAML and
-`--print-config` prints the resolved settings. Default output directories are
-`outputs/flow_matching` and `outputs/beckmann`.
-
-Training supports padding, AdamW, warmup/step decay, gradient accumulation,
-gradient clipping, EMA, validation, and distributed data parallelism. CUDA flow
-matching can use bfloat16; Beckmann's JVP path uses float32. `train.batch_size` is
-per device; the effective batch size multiplies by GPU count and
-`train.accumulate_grad_batches`. Validation crops and noise are fixed across
-epochs. Validation uses EMA weights and does not duplicate examples across ranks.
-
-```bash
-python -m src.train resume=outputs/flow_matching/last.pt train.epochs=500
-python -m src.train generative=beckmann resume=outputs/beckmann/last.pt \
-  train.precision=float32 train.epochs=500
-```
-
-Checkpoints contain raw/EMA weights, model/objective configs, optimizer/scheduler,
-epoch, global step, and per-rank RNG states. Resume retains the original model,
-objective, optimizer, batch/accumulation settings, precision, and world size.
-For a run with custom overrides, load its saved configuration directly:
-
-```bash
-python -m src.train --config outputs/beckmann/config.yaml \
-  resume=outputs/beckmann/last.pt train.epochs=500
-```
-
-`last.pt` is written each epoch, `best.pt` tracks the best validation loss (training
-loss if validation is disabled), and periodic checkpoints use
-`train.checkpoint_every`. `metrics.jsonl` records epoch losses and learning rate.
-
-### Crops and the batch dictionary
-
-Training selects a sequential or spatial crop with configurable probability.
-A sequential crop allocates a random residue budget across chains and selects one
-contiguous segment per included chain. Every chain contributes when the residue
-budget permits. A spatial crop selects a uniformly random protein residue, shifts
-the spatial center by a random fraction of the crop radius, and takes the nearest
-residues. It neither finds an interface residue nor forces a contacting residue
-into the crop center. `data.center_jitter=0` turns off the displacement. A spatial
-crop may contain a subset of chains. Residue order/positions are retained; chain
-breaks are recomputed after cropping. Crops are centered over the **entire system**,
-then randomly rotated, preserving relative multimer geometry.
-
-The collated dictionary is the model's feature interface:
-
-| Key | Shape | Meaning |
-| --- | --- | --- |
-| `id` | list of B strings | System identifiers |
-| `aatype` | `[B,N]`, long | Residue types |
-| `chain_index` | `[B,N]`, long | Chain identity; used for same-chain relations |
-| `residue_index` | `[B,N]`, long | Sequence position; gaps are retained |
-| `sequence_index` | `[B,N]`, long | Position used to retrieve PLM rows |
-| `chain_break` | `[B,N]`, bool | Start of a chain or a sequence/crop gap |
-| `mask` | `[B,N]`, bool | True for real residues, False for padding |
-| `plm_embedding` | `[B,N,D]`, float32 | PLM features; present when `plm_dim>0` |
-| `coords` | `[B,N,3]`, float32 | Clean centered coordinates in **nm**, training only |
-
-The backbone takes `model(features, noisy_coords, time)` and returns `[B,N,3]`.
-Its output is interpreted by the selected generative method; FASTA features need
-no clean coordinates. Setting `model.plm_dim=0` explicitly selects an
-embedding-free experiment. No PLM is loaded inside the model or data workers.
-
-### Generative objectives
-
-Flow matching uses `x_t=(1-t)z+t*x`, centered Gaussian `z`, and the default
-IDPFold2 time sampler: 98% Beta(1.9,1), 2% uniform. With velocity prediction, the
-loss is masked velocity MSE against `x-z`; with
-`generative.prediction=coordinates`, it is clean-coordinate MSE weighted by
-`1/((1-t)^2+1e-5)`. Time t is provided to the network. The basic sampler uses Euler
-integration from t=0 to t=1.
-
-For Beckmann maps, sequence replaces the reference implementation's class label.
-The network's time input is an **anchor omega**, independent of interpolation t.
-The map never receives the actual transport time. The two terms are:
-
-```text
-I_t = (1-t)z + t*x
-transport_target = stop_gradient(T(I_t; omega) + J_T(I_t; omega) @ (x-z))
-transport = adaptive_MSE(T(I_t; omega), transport_target)
-s ~ Uniform(omega, 1)
-endpoint = adaptive_MSE(T((1-s)z+s*x; omega), x)
-loss = transport_weight * transport + endpoint_weight * endpoint
-```
-
-The exact coordinate JVP is computed using `torch.func.jvp`; its target is detached,
-so backward does not differentiate through the JVP. Both loss terms use one
-ordinary wrapped model forward, preserving the DDP backward path. At inference,
-one evaluation `T(z; read_anchor)` generates the endpoint directly.
-
-The initial protein recipe uses logit-normal interpolation times, anchors in
-`[0.8,1]`, read anchor 0.9, fixed loss weights, and per-coordinate MSE with detached
-adaptive weights `(MSE+epsilon)^(-power)`. These length-normalized losses and the
-recipe are protein adaptations, not the ImageNet hyperparameters or the full SBM
-training recipe. The implementation intentionally uses the unguided transport and
-endpoint core. Set both `generative.anchor_min=1` and
-`generative.read_anchor=1` for clean-boundary BTM. Guidance, teachers, MoE, and
-inference refinements are outside this first version.
-
-Reference: [Scalable-Beckmann-Maps](https://github.com/shiyiwang958/Scalable-Beckmann-Maps),
-reviewed at commit `31245c6b36ede60b9fbea580e6f4d1224e12ff3b`, especially
-[`src/sbm/loss.py`](https://github.com/shiyiwang958/Scalable-Beckmann-Maps/blob/31245c6b36ede60b9fbea580e6f4d1224e12ff3b/src/sbm/loss.py).
-The transport target follows that implementation; the code here is independently
-written around protein features and masking.
-
-## Generate from FASTA
-
-Each FASTA record describes one system. Separate chains with `:`; identical
-chains must be listed repeatedly to specify homomer stoichiometry.
-
-```fasta
->monomer
-ACDEFGHIKLMNPQRSTVWY
->heterodimer
-ACDEFGHIK:LMNPQRSTVWY
->three_chain_complex
-ACDEFGHIK:LMNPQRSTVWY:ACDEFGHIK
-```
-
-```bash
-# Cache embeddings for new sequences using the training PLM/window recipe:
-python -m scripts.prepare_embeddings --fasta input.fasta --output data/embeddings
-
-# The checkpoint supplies all backbone/objective settings:
 python -m src.inference checkpoint=outputs/flow_matching/best.pt \
-  fasta=input.fasta num_samples=100 batch_size=4
-
-python -m src.inference checkpoint=outputs/beckmann/best.pt \
-  fasta=input.fasta output_dir=outputs/beckmann_samples num_samples=100
+  fasta=input.fasta embedding_dir=data/embeddings_e1 num_samples=20 \
+  write_contact_maps=true
 ```
 
-Sampling uses EMA by default (`use_ema=false` selects raw weights). `steps=null`
-automatically selects 100 Euler steps for FM and one evaluation for Beckmann.
-Override `steps` for FM; Beckmann requires exactly one. Files are written under
-`<output_dir>/<FASTA_ID>/sample_0001.cif`, with run metadata in `generation.json`.
-`output_format=pdb` writes PDB when its chain/residue/coordinate field limits allow.
-Output coordinates are in Å. Inference uses the full sequences without crops.
+A FASTA record is one system; use `ACDE:GHIK:LMNP` for three chains. Prepare its
+embeddings with the same E1/MSA recipe before inference. Single-device CPU/CUDA
+and `torchrun` use PyTorch. Exact BM forward-mode JVP requires float32; FM supports
+CUDA bfloat16. Sequence encoding is cached once per sampling batch during FM
+rollout. There is no CFG or self-conditioning.
 
-The network directly embeds Cartesian coordinates and learns rotation behavior
-from augmentation, as in the IDPFold2 design; it is not analytically SE(3)
-equivariant. This first version provides the training/sampling machinery, not a
-pretrained generator or an assessment of structural/ensemble quality.
+### Attention backends
 
-## Code map and checks
+`model.attention_backend=auto` is the default. No command changes are required.
 
-| Location | Responsibility |
+| Setting | Behavior |
 | --- | --- |
-| `configs/` | Model/data/training/inference settings and method recipes |
-| `scripts/prepare_dataset.py` | Raw structures → slim NPZ + manifest + unique FASTA |
-| `scripts/split_dataset.py` | Exact-sequence or external-cluster grouped split |
-| `scripts/prepare_embeddings.py` | FASTA → deduplicated PLM caches |
-| `src/data/` | Structure/sequence conventions, crops, dataset, padding |
-| `src/model/` | Dense single-stream Cα transformer |
-| `src/generative/` | Independent flow-matching and Beckmann objectives/samplers |
-| `src/train.py`, `src/inference.py` | Runtime entry points |
-| `src/utils/` | Config, device/checkpoint/EMA, structure output helpers |
+| `auto` | CUDA: compiled FlexAttention when eligible, otherwise SDPA; CPU: explicit |
+| `flex` | Require an eligible CUDA setup; report unsupported configurations clearly |
+| `sdpa` | PyTorch scaled dot-product attention |
+| `explicit` | Original matrix multiplication/softmax implementation |
+
+Flex eligibility requires PyTorch >=2.6 (2.8+ recommended), an Ampere-or-newer CUDA
+GPU (SM80+), Triton, float32/float16/bfloat16, and head dimension 16–256 that is a
+power of two. The default head dimension is 64. Core PyTorch 2.5 environments
+remain supported through SDPA/explicit. All backends preserve chain gates,
+registers, padding and gradients through learned pair/contact/distance biases.
+Compilation errors on an otherwise eligible setup are surfaced; use `sdpa` or
+`explicit` to diagnose them. `auto` does not hide runtime/compiler/OOM failures.
+
+**BM's complete generative loss always uses explicit attention**, for both its
+stopped-JVP target and matching prediction. Direct functorch transforms also take
+this exact path. Ordinary BM sampling and auxiliary forwards can use the configured
+accelerated backend. Changing kernels adds no weights; existing v2 checkpoint
+weights remain compatible. Older v2 recipes without this setting default to auto.
+
+```bash
+# Force FlexAttention for CUDA FM training:
+python -m src.train model.attention_backend=flex
+# Override the checkpoint's choice at inference:
+python -m src.inference attention_backend=sdpa
+# Compare attention forward+backward on the cluster:
+python -m scripts.benchmark_attention --lengths 256 512 1024 --backward
+```
+
+The benchmark checks outputs and learned-bias gradients against explicit attention
+and reports first-call time, steady-state time and extra peak allocated memory.
+Omit `--backward` for inference; use `--dtype float32` for BM-like sampling precision.
+It measures the attention module with supplied biases, not full-model throughput.
+
+SimpleFold2 uses FlexAttention for block-local atom attention and SDPA for global
+attention. SurPass keeps its existing global intra/inter-chain pattern; the Flex
+score function fuses its masks and learned biases without materializing attention
+score/probability matrices. This version does not build sparse block masks or
+truncate contacts. Pair biases/contact maps still use quadratic memory, so the
+full model is not linear-memory. Speedup depends on length, GPU, precision and
+compilation amortization. Triton is used for Flex because trainable captured-bias
+backward is required; the newer FA4 backend does not currently support that path.
+Small numerical differences and nondeterministic captured-bias gradient atomics
+are possible; select explicit for strict comparisons.
+
+The weighted objective combines FM/BM with structural inter-chain contacts,
+explicit PPI labels, explicit IDR/interface labels, and detached-candidate Cα
+quality supervision. Unknown annotations contribute zero loss. See
+`configs/train.yaml` for all coefficients. Set unused coefficients to zero;
+quality adds an extra model prediction during training. Checkpoints record the
+number of supervised labels actually used. Auxiliary scores with no training
+labels are reported as untrained instead of as binding probabilities.
+
+Inference writes Cα mmCIF/PDB samples, `generation.json`, and optional
+`scores.json` with per-residue quality and explicit-label-trained interaction
+scores. `write_contact_maps=true` also saves `ensemble_contacts.npz`: empirical
+Cα contact occupancy at 0.8 nm, chain/residue indices and an inter-chain mask.
+Use the mask when analyzing interfaces. Samples remain in generation order;
+quality does not filter away flexible conformers. These maps describe generated
+samples, not experimental occupancies or dynamical transition rates.
+
+`last.pt`, `best.pt`, periodic checkpoints, `config.yaml`, and `metrics.jsonl`
+contain the reproducible training state. Resume with `resume=.../last.pt`; the
+model/data/embedding/objective recipe and world size must remain unchanged.
+The new architecture uses checkpoint format `surpass_ca_v2`; old v1 models must
+be retrained. This repository does not ship newly trained weights.
+
+## Validation
 
 ```bash
 python -m pytest -q
 ```
 
-Tests cover PDB/mmCIF reading, missing sequence positions, alternate locations,
-multimodel files, grouped splits, embedding lookup/windowing, crops, padding,
-chain-permutation behavior, coordinate JVP finite differences, the reference
-stopped-JVP gradient, both objectives/samplers, and prepare → train → resume →
-FASTA inference. Resume is checked against continuous training. Real pretrained
-PLM extraction and CUDA/multi-GPU runs require the corresponding environment.
+Tests exercise both objectives, stopped BM gradients, full coordinate JVP,
+chain permutation and padding, nonzero pair-update gradients, deterministic
+resume/inference, sequence-only masking, crop-aware labels, source splitting,
+source balancing, quality invariance, and A3M/window alignment. Optional dependency
+adapters have contract tests; run real AtomWorks and E1 smoke tests in the installed
+cluster environment before large-scale preparation. See the design report for
+the precise validation performed for this revision.

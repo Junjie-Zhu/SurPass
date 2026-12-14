@@ -95,7 +95,7 @@ def test_beckmann_sampling_one_call_and_no_integration(tiny_model, batch):
 def test_plm_condition_is_required_and_learned(batch):
     model = SurPass(token_dim=32, num_layers=1, num_heads=4, condition_dim=16,
                     time_dim=8, index_dim=8, plm_dim=5, num_registers=0, distance_bins=8)
-    with pytest.raises(ValueError, match="PLM"):
+    with pytest.raises(KeyError, match="plm_embedding"):
         model(batch, batch["coords"], torch.ones(2))
     batch["plm_embedding"] = torch.randn(2, 9, 5)
     FlowMatching().loss(model, batch)[0].backward()

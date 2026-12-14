@@ -8,7 +8,13 @@ resume: null
 data:
   train_manifest: ./data/proteins/train.jsonl
   val_manifest: ./data/proteins/val.jsonl
-  embedding_dir: ./data/embeddings
+  embedding_dir: ./data/embeddings_e1
+  embedding_backend: e1
+  ddi_manifest: null  # Deliberately unset: labeled AFDB/DDI structures or sequences.
+  sequence_manifest: null  # Deliberately unset: experimental sequence annotations.
+  sequence_max_length: 2048  # Full-chain PPI labels cannot be silently cropped.
+  check_sequence_overlap: true
+  source_weights: {}  # Optional relative masses per source_kind; {} = uniform records.
   crop_size: 256
   spatial_probability: 0.5
   center_jitter: 0.5
@@ -17,16 +23,28 @@ data:
 model:
   token_dim: 768
   num_layers: 10
+  encoder_layers: 4
   num_heads: 12
   condition_dim: 512
   time_dim: 256
   index_dim: 128
-  plm_dim: 1280  # Set 0 for an explicitly embedding-free experiment.
+  plm_dim: 1280  # Frozen Profluent-E1-600m final layer, with unpaired MSA context.
   expansion: 2
   num_registers: 10
   relative_position: 32
   distance_bins: 32
   distance_max: 3.0  # nm; smooth distance bases are compatible with Beckmann JVP.
+  pair_update_every: 4  # Refresh low-rank decoder attention bias at blocks 4 and 8.
+  pair_rank: 32
+  chain_gated: true
+  attention_backend: auto  # CUDA: Flex if supported, otherwise SDPA; CPU/BM loss/JVP: explicit.
+
+auxiliary:
+  contact: 0.1  # Inter-chain Cα contacts from trusted structural examples.
+  interaction: 0.1  # Only explicit chain-pair labels; no automatic monomer negatives.
+  idr: 0.05  # Only explicit residue annotations; unknown labels are masked.
+  interface: 0.05
+  quality: 0.1  # Cα lDDT on detached current-model denoising candidates.
 
 train:
   epochs: 250
