@@ -32,6 +32,8 @@ def load_config(name, argv=None):
     if 'data' in config and 'source_weights' in config.data:
         # Source names are user-defined; keep the rest of the recipe strict.
         OmegaConf.set_struct(config.data.source_weights, False)
+    if 'auxiliary' in config:
+        OmegaConf.set_struct(config.auxiliary, False)
     config = OmegaConf.merge(config, OmegaConf.from_dotlist(overrides))
     OmegaConf.resolve(config)
     if args.print_config:

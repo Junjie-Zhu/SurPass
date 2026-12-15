@@ -193,6 +193,8 @@ def test_sequence_only_end_to_end_checkpoint_records_real_labels(tmp_path, metho
     config = tiny_config(tmp_path, method)
     config.data.train_manifest = str(path)
     config.data.val_manifest = None
+    config.data.dataset = 'mixed'
+    config.auxiliary = {'interaction': 1., 'idr': .1}
     run(config)
     checkpoint = torch.load(tmp_path / 'run' / 'last.pt', weights_only=False)
     assert checkpoint['supervision']['interaction_labels'] == 2

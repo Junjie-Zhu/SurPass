@@ -32,6 +32,8 @@ def run(config):
         if current_recipe != checkpoint.get('embedding_recipe'):
             raise ValueError('Inference embeddings must use the training embedding recipe')
     model_options = dict(recipe['model'])
+    # Older v2 recipes fed nm directly into the Cartesian projection/head.
+    model_options.setdefault('coordinate_scale_angstrom', 10.0)
     if config.get('attention_backend') is not None:
         model_options['attention_backend'] = config.attention_backend
     model = SurPass(**model_options).to(device).eval()

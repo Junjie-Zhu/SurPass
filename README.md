@@ -9,10 +9,10 @@ all-atom output.
 | Method | Prediction | Training | Sampling |
 | --- | --- | --- | --- |
 | `flow_matching` | Velocity, or clean coordinates | Linear flow matching | Euler integration, default 100 steps |
-| `beckmann` | Endpoint coordinates | Stopped-JVP transport and endpoint losses | One network evaluation |
+| `beckmann` | Endpoint coordinates | Plain transport MSE + aligned endpoint MSE + smooth lDDT | One network evaluation |
 
 The encoder processes amino-acid, position, chain-break, chemical and frozen
-**Profluent-E1-600m final-layer embeddings with unpaired MSA context**. The decoder
+**Profluent-E1-600m final-layer embeddings, single-sequence or with unpaired MSA context**. The decoder
 combines its sequence latent with noisy coordinates and time (FM) or anchor (BM).
 Default depths are 4 encoder and 10 decoder blocks, width 768, 12 heads. Persistent
 latents are one-dimensional residue features. Relative-position/geometry biases
@@ -20,11 +20,45 @@ and rank-32 projected attention-bias updates at decoder blocks 4 and 8 provide
 pair information without triangle updates or an evolving high-dimensional pair
 trunk. These are SurPass adaptations, not pretrained SimpleFold-compatible weights.
 
-The model adds separate intra/inter-chain attention with per-head mixture gates,
+The optional annotation framework includes separate intra/inter-chain attention with per-head mixture gates,
 symmetric residue-contact scores, explicit chemical contact channels, chain-pair
 interaction scores, optional residue IDR/interface scores, and a Cα lDDT quality
 head. See [the design report](docs/practical_model.md) for assumptions, limitations,
 and the proposed integration of sequence and structure supervision.
+
+## First PDB trial (current defaults)
+
+The default recipe now uses plain BM transport MSE + whole-complex-aligned endpoint
+MSE + smooth Cα lDDT. Ordinary gated self-attention replaces the separate intra/
+inter-chain branches for this trial. Annotation/confidence losses are disabled.
+Each checkpoint round saves five fixed-seed validation GT/generated pairs and
+periodic/latest checkpoints; no loss-selected best model is written.
+
+See **[the complete PDB trial pipeline and loss equations](docs/pdb_trial.md)**.
+
+```bash
+# Download 1000 protein-containing X-ray/EM entries at resolution <5 Å, then prepare/split:
+bash scripts/run_pdb_trial.sh download
+bash scripts/run_pdb_trial.sh prepare
+bash scripts/run_pdb_trial.sh split
+# Supply local query-indexed A3Ms for E1, then train:
+MSA_DIR=/path/to/hash_indexed_a3m bash scripts/run_pdb_trial.sh embed
+bash scripts/run_pdb_trial.sh train
+```
+
+For a single-sequence E1 trial, use `MSA_MODE=single` for **both** stages:
+
+```bash
+MSA_MODE=single bash scripts/run_pdb_trial.sh embed
+MSA_MODE=single bash scripts/run_pdb_trial.sh train
+```
+
+The wrapper keeps modes in separate `embeddings_e1_<mode>` directories.
+`EMBEDDING_DIR=/path/to/cache` overrides the path, including for existing caches.
+Use `PDB_RAW_DIR=/path/to/pdb_mirror` during preparation to reuse existing data.
+The guide covers sharding, multi-GPU training, resume, checkpoints and optional FM.
+The following sections also document the optional annotation framework; it is
+not enabled in the first PDB trial.
 
 ## Install
 
@@ -75,7 +109,12 @@ as an automatic fallback. Rebuild caches with AtomWorks for production training.
 fail before processing starts.
 
 Outputs are `manifest.jsonl`, `structures/*.npz`, `sequences.fasta`, and
-`errors.jsonl`. Cached coordinates are Å; model computations are nm.
+`errors.jsonl`. Cached/exported coordinates are Å; physical geometry and losses
+use nm. Learned Cartesian inputs are **Å/16**, and the head outputs are multiplied
+by **16 Å** (`model.coordinate_scale_angstrom=16.0`). BM transport times and
+boundary times follow the unguided recipe in Algorithm 2 of the supplied SBM
+paper. Optional residual normalization and final-layer gradient balancing are
+listed explicitly in `configs/train.yaml`; plain loss remains the default.
 `sequence_index` maps observed residues to the full chain sequence; `residue_index`
 preserves gaps. A missing Cα is absent from coordinate loss, not an IDR label.
 
@@ -164,7 +203,7 @@ python -m src.train generative=beckmann train.precision=float32
 torchrun --standalone --nproc_per_node=4 -m src.train \
   data.train_manifest=data/joint/train.jsonl data.val_manifest=data/joint/val.jsonl
 
-python -m src.inference checkpoint=outputs/flow_matching/best.pt \
+python -m src.inference checkpoint=outputs/flow_matching/last.pt \
   fasta=input.fasta embedding_dir=data/embeddings_e1 num_samples=20 \
   write_contact_maps=true
 ```
@@ -225,7 +264,7 @@ backward is required; the newer FA4 backend does not currently support that path
 Small numerical differences and nondeterministic captured-bias gradient atomics
 are possible; select explicit for strict comparisons.
 
-The weighted objective combines FM/BM with structural inter-chain contacts,
+When explicitly enabled, the optional annotation objective combines FM/BM with structural inter-chain contacts,
 explicit PPI labels, explicit IDR/interface labels, and detached-candidate Cα
 quality supervision. Unknown annotations contribute zero loss. See
 `configs/train.yaml` for all coefficients. Set unused coefficients to zero;
@@ -241,8 +280,8 @@ Use the mask when analyzing interfaces. Samples remain in generation order;
 quality does not filter away flexible conformers. These maps describe generated
 samples, not experimental occupancies or dynamical transition rates.
 
-`last.pt`, `best.pt`, periodic checkpoints, `config.yaml`, and `metrics.jsonl`
-contain the reproducible training state. Resume with `resume=.../last.pt`; the
+`last.pt`, periodic checkpoints, `config.yaml`, and `metrics.jsonl`
+contain the reproducible training state. No best checkpoint is selected from loss. Resume with `resume=.../last.pt`; the
 model/data/embedding/objective recipe and world size must remain unchanged.
 The new architecture uses checkpoint format `surpass_ca_v2`; old v1 models must
 be retrained. This repository does not ship newly trained weights.

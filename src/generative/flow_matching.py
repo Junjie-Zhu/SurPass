@@ -2,12 +2,14 @@
 
 import torch
 
-from src.generative.common import cache_sequence, center, gaussian_like, masked_mse, weighted_mean
+from src.losses.structure import StructureLoss
+
+from src.generative.common import cache_sequence, center, gaussian_like
 
 
 class FlowMatching:
     def __init__(self, prediction="velocity", noise_scale=1.0, time_distribution="mix_beta",
-                 beta_alpha=1.9, beta_beta=1.0, time_epsilon=1e-4):
+                 beta_alpha=1.9, beta_beta=1.0, time_epsilon=1e-4, loss_config=None):
         if prediction not in {"velocity", "coordinates"}:
             raise ValueError("FM prediction must be velocity or coordinates")
         if time_distribution not in {"uniform", "mix_beta"}:
@@ -17,6 +19,7 @@ class FlowMatching:
         self.prediction, self.noise_scale = prediction, noise_scale
         self.time_distribution, self.time_epsilon = time_distribution, time_epsilon
         self.beta_alpha, self.beta_beta = beta_alpha, beta_beta
+        self.structure_loss = StructureLoss(**dict(loss_config or {}))
 
     def loss(self, model, batch):
         clean, mask = batch["coords"], batch["mask"]
@@ -28,13 +31,8 @@ class FlowMatching:
         time = time.clamp(self.time_epsilon, 1 - self.time_epsilon)
         xt = (1 - time[:, None, None]) * noise + time[:, None, None] * clean
         prediction = model(batch, xt, time)
-        if self.prediction == "velocity":
-            # Same velocity objective as IDPFold2's time-weighted clean-coordinate MSE.
-            error = masked_mse(prediction, clean - noise, mask)
-        else:
-            error = masked_mse(prediction, clean, mask) / ((1 - time).square() + 1e-5)
-        loss = weighted_mean(error, batch.get('structure_weight'))
-        return loss, {"flow": loss.detach()}
+        return self.structure_loss.flow_matching(prediction, self.prediction, xt, noise, clean, time, mask,
+                                                 batch.get('structure_weight'))
 
     @torch.no_grad()
     def sample(self, model, features, steps=100, generator=None):

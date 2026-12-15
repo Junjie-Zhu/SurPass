@@ -8,6 +8,8 @@ import torch
 from torch.utils.data import Dataset
 
 from src.data.cropping import crop_indices
+from src.data.cache import load_structure
+from src.losses.geometry import centered_random_rotation
 from src.data.sequence import chain_breaks, load_embeddings, sequence_features
 
 
@@ -35,9 +37,7 @@ class StructureDataset(Dataset):
 
     def __getitem__(self, index):
         record = self.records[index]
-        path = self.manifest.parent / record["path"]
-        with np.load(path, allow_pickle=False) as archive:
-            arrays = {key: archive[key] for key in archive.files}
+        arrays = load_structure(record, self.manifest.parent)
         generator = torch.Generator().manual_seed(self.seed + self.epoch * len(self) + index)
         coords = torch.from_numpy(arrays["coords"].copy()).float()
         chain_index = torch.from_numpy(arrays["chain_index"].copy()).long()
@@ -48,12 +48,8 @@ class StructureDataset(Dataset):
         coords = coords[selected]
         coords = coords - coords.mean(0, keepdim=True)
         if self.augment:
-            # QR with sign correction samples SO(3), excluding reflections.
-            rotation, triangular = torch.linalg.qr(torch.randn(3, 3, generator=generator))
-            rotation = rotation * torch.diagonal(triangular).sign()[None]
-            rotation[:, -1] *= torch.linalg.det(rotation).sign()
-            coords = coords @ rotation
-        sample["coords"] = coords / 10.0  # Cache/output Å; all model computations nm.
+            coords = centered_random_rotation(coords, generator)
+        sample["coords"] = coords / 10.0  # Physical nm; network scales Cartesian channels to Å/16.
         sample["mask"] = torch.ones(len(selected), dtype=torch.bool)
         sample["chain_break"] = chain_breaks(sample["chain_index"], sample["residue_index"])
         sample["id"] = record["id"]

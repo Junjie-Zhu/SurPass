@@ -1,4 +1,4 @@
-generative: flow_matching
+generative: beckmann
 
 seed: 42
 device: auto
@@ -6,6 +6,7 @@ output_dir: ./outputs/${generative.name}
 resume: null
 
 data:
+  dataset: structure  # Direct cache reader; use mixed only for later annotation experiments.
   train_manifest: ./data/proteins/train.jsonl
   val_manifest: ./data/proteins/val.jsonl
   embedding_dir: ./data/embeddings_e1
@@ -28,7 +29,8 @@ model:
   condition_dim: 512
   time_dim: 256
   index_dim: 128
-  plm_dim: 1280  # Frozen Profluent-E1-600m final layer, with unpaired MSA context.
+  plm_dim: 1280  # Frozen E1; either single-sequence or unpaired MSA-conditioned cache.
+  coordinate_scale_angstrom: 16.0  # Cartesian input Å/16; head output *16 Å (=1.6 nm).
   expansion: 2
   num_registers: 10
   relative_position: 32
@@ -36,24 +38,33 @@ model:
   distance_max: 3.0  # nm; smooth distance bases are compatible with Beckmann JVP.
   pair_update_every: 4  # Refresh low-rank decoder attention bias at blocks 4 and 8.
   pair_rank: 32
-  chain_gated: true
+  chain_gated: false  # Ordinary gated self-attention over all residues, any chain count.
   attention_backend: auto  # CUDA: Flex if supported, otherwise SDPA; CPU/BM loss/JVP: explicit.
 
-auxiliary:
-  contact: 0.1  # Inter-chain Cα contacts from trusted structural examples.
-  interaction: 0.1  # Only explicit chain-pair labels; no automatic monomer negatives.
-  idr: 0.05  # Only explicit residue annotations; unknown labels are masked.
-  interface: 0.05
-  quality: 0.1  # Cα lDDT on detached current-model denoising candidates.
+# The first PDB trial has exactly the three named terms described in docs/pdb_trial.md.
+losses:
+  rigid_alignment: true
+  smooth_lddt_weight: 1.0
+  lddt_cutoff_nm: 1.5
+  lddt_temperature_nm: 0.1
+  bm_transport_weight: 1.0
+  bm_endpoint_weight: 1.0
+  bm_normalize_transport: false  # Algorithm 2: stopped 1/(per-example MSE + epsilon).
+  bm_transport_epsilon: 0.01  # In nm² with our 3N-normalized residual; not image-latent units.
+  bm_balance_gradients: false  # Algorithm 2: scale up the smaller final-layer gradient norm.
+
+auxiliary: {}  # No contact/PPI/IDR/interface/confidence training in this trial.
 
 train:
   epochs: 250
   batch_size: 8  # per device
   accumulate_grad_batches: 1
-  precision: bfloat16  # CUDA FM only; Beckmann and CPU use float32.
+  precision: float32  # CUDA FM only; Beckmann and CPU use float32.
   gradient_clip: 1.0
   ema_decay: 0.999
-  checkpoint_every: 10
+  checkpoint_every: 1
+  validation_samples: 5
+  validation_sample_steps: null  # BM: one evaluation; FM: 100 Euler steps.
 
 optimizer:
   lr: 0.0001

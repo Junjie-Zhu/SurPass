@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from src.data.cache import load_structure
 from src.data.dataset import StructureDataset, inference_features
 from src.data.sequence import clean_sequence
 
@@ -46,17 +47,16 @@ class MixedDataset(Dataset):
             raise ValueError(f"{record['id']}: invalid structure_weight")
         if structural and weight > 0:
             sample = part[row]
-            with np.load(part.manifest.parent / record['path'], allow_pickle=False) as archive:
-                sequences = archive['sequences'].tolist()
-                original_chain = archive['chain_index']
-                original_sequence_index = archive['sequence_index']
-                complete = [set(original_sequence_index[original_chain == c].tolist())
+            archive = load_structure(record, part.manifest.parent)
+            sequences = archive['sequences'].tolist()
+            original_chain = archive['chain_index']
+            original_sequence_index = archive['sequence_index']
+            complete = [set(original_sequence_index[original_chain == c].tolist())
                             == set(sample['sequence_index'][sample['chain_index'] == c].tolist())
                             for c in range(len(sequences))]
         else:
             if structural:
-                with np.load(part.manifest.parent / record['path'], allow_pickle=False) as archive:
-                    sequences = archive['sequences'].tolist()
+                sequences = load_structure(record, part.manifest.parent)['sequences'].tolist()
             else:
                 sequences = [clean_sequence(s) for s in record['sequences']]
             if sum(map(len, sequences)) > self.sequence_max_length:

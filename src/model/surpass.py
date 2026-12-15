@@ -58,7 +58,8 @@ class SurPass(nn.Module):
     def __init__(self, token_dim=768, num_layers=10, num_heads=12, condition_dim=512,
                  time_dim=256, index_dim=128, plm_dim=1280, expansion=2,
                  num_registers=10, relative_position=32, distance_bins=32, distance_max=3.0,
-                 encoder_layers=4, pair_update_every=4, pair_rank=32, chain_gated=True, attention_backend='auto'):
+                 encoder_layers=4, pair_update_every=4, pair_rank=32, chain_gated=False, attention_backend='auto',
+                 coordinate_scale_angstrom=16.0):
         super().__init__()
         if token_dim < 1 or num_heads < 1 or token_dim % num_heads or min(num_layers, encoder_layers) < 1:
             raise ValueError('Positive num_heads must divide token_dim; depths must be positive')
@@ -66,8 +67,12 @@ class SurPass(nn.Module):
             raise ValueError('Invalid feature dimensions')
         if pair_update_every < 1 or pair_rank < 1:
             raise ValueError('Pair update interval and rank must be positive')
+        if not math.isfinite(coordinate_scale_angstrom) or coordinate_scale_angstrom <= 0:
+            raise ValueError('coordinate_scale_angstrom must be finite and positive')
+        self.coordinate_scale_angstrom = coordinate_scale_angstrom
         self.token_dim, self.time_dim, self.index_dim, self.plm_dim = token_dim, time_dim, index_dim, plm_dim
         self.pair_update_every = pair_update_every
+        self.chain_gated = chain_gated
         self.attention_backend = validate_backend(attention_backend)
 
         ## single representation encoding
@@ -117,7 +122,7 @@ class SurPass(nn.Module):
                   + self.chemical_projection(self.chemistry[features['aatype']]))
         if self.plm is not None:
             tokens = tokens + self.plm(features['plm_embedding'])
-        cross = features['chain_index'][:, :, None] != features['chain_index'][:, None, :]
+        cross = (features['chain_index'][:, :, None] != features['chain_index'][:, None, :]) if self.chain_gated else None
         bias = self.bias(features)
         for block in self.encoder:
             tokens = block(tokens, self.encoder_condition, bias, mask, cross)
@@ -138,7 +143,8 @@ class SurPass(nn.Module):
         # prepare featurized inputs
         mask = features['mask']
         noisy_coords = noisy_coords * mask[..., None]
-        coordinate_tokens = self.coordinate_input(noisy_coords)
+        # Public coordinates/velocities stay in nm; learned Cartesian channels use Å/16.
+        coordinate_tokens = self.coordinate_input(noisy_coords / (self.coordinate_scale_angstrom / 10.0))
         tokens = self.fusion(torch.cat([encoded, coordinate_tokens], -1)) * mask[..., None]  # single
         condition = self.condition_transition(self.time(sinusoidal_embedding(time * 1000, self.time_dim))[:, None])  # condition
         bias = self.bias(features, noisy_coords)  # pair
@@ -148,13 +154,14 @@ class SurPass(nn.Module):
         bias = bias + contacts[:, None] * self.contact_bias_scale[None, :, None, None]
 
         # register cross attention regions and empty tokens
-        cross = features['chain_index'][:, :, None] != features['chain_index'][:, None, :]
+        cross = (features['chain_index'][:, :, None] != features['chain_index'][:, None, :]) if self.chain_gated else None
         registers = 0 if self.registers is None else len(self.registers)
         if registers:
             tokens = torch.cat([self.registers[None].expand(len(tokens), -1, -1), tokens], 1)
             mask = F.pad(mask, (registers, 0), value=True)
             bias = F.pad(bias, (registers, 0, registers, 0))
-            cross = F.pad(cross, (registers, 0, registers, 0))
+            if cross is not None:
+                cross = F.pad(cross, (registers, 0, registers, 0))
 
         # main decoder trunks
         current_bias = bias
@@ -162,6 +169,7 @@ class SurPass(nn.Module):
             if i and i % self.pair_update_every == 0:
                 current_bias = bias + self.pair_updates[i // self.pair_update_every - 1](tokens)
             tokens = block(tokens, condition, current_bias, mask, cross)
-        prediction = self.output(self.output_norm(tokens[:, registers:])) * features['mask'][..., None]
+        prediction = self.output(self.output_norm(tokens[:, registers:])) * (self.coordinate_scale_angstrom / 10.0)
+        prediction = prediction * features['mask'][..., None]
         mean = prediction.sum(1, keepdim=True) / features['mask'].sum(1, keepdim=True).clamp_min(1)[..., None]
         return (prediction - mean) * features['mask'][..., None]

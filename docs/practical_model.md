@@ -1,5 +1,9 @@
 # SurPass practical model revision
 
+**Historical architecture/annotation design note.** The current first-trial
+defaults supersede its loss/attention/checkpoint settings; see
+[the PDB trial guide](pdb_trial.md). Annotation training below is now opt-in.
+
 This revision implements a Cα sequence encoder/coordinate decoder and independently
 masked supervision for structures, PPI pairs, IDR/interface sites and generated
 structure quality. PDB remains the configured structural input. DDI and sequence

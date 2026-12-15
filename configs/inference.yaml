@@ -1,4 +1,4 @@
-checkpoint: ./outputs/flow_matching/best.pt
+checkpoint: ./outputs/beckmann/last.pt
 fasta: ./input.fasta
 embedding_dir: ./data/embeddings_e1
 output_dir: ./outputs/samples

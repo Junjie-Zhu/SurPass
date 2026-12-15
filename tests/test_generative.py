@@ -6,9 +6,11 @@ import torch
 from src.data.collate import collate_samples
 from src.data.dataset import inference_features
 from src.generative.beckmann import BeckmannMap
-from src.generative.common import adaptive_loss, center, gaussian_like
+from src.generative.common import center, gaussian_like, masked_mse
 from src.generative.flow_matching import FlowMatching
 from src.model.surpass import SurPass
+from src.losses.geometry import rigid_align
+from src.losses.structure import StructureLoss
 
 
 @pytest.mark.parametrize("method", [FlowMatching(), FlowMatching(prediction="coordinates"), BeckmannMap()])
@@ -66,15 +68,20 @@ def test_beckmann_stopped_gradient_matches_reference(tiny_model, batch):
     torch.manual_seed(123)
     clean, mask = batch["coords"], batch["mask"]
     z = gaussian_like(clean, mask)
-    t = torch.randn(len(clean)).sigmoid()
-    omega = .8 + .2 * torch.rand_like(t)
-    end = omega + (1 - omega) * torch.rand_like(t)
+    omega = .8 + .2 * torch.rand(len(clean))
+    early = (torch.randn(len(clean)) - 1.2).sigmoid()
+    late = .3 + (omega - .3) * torch.rand_like(omega)
+    t = torch.where(torch.rand_like(omega) < .5, late, early)
+    end = omega + (1 - omega) * torch.rand_like(omega)
+    end = torch.where(torch.rand_like(omega) < .5, omega, end)
     it = (1 - t[:, None, None]) * z + t[:, None, None] * clean
     ie = (1 - end[:, None, None]) * z + end[:, None, None] * clean
     prediction, jvp = torch.func.jvp(lambda x: reference(batch, x, omega), (it,), (clean - z,))
     target = prediction.detach() + jvp.detach()
-    expected = adaptive_loss(prediction, target, mask, .5, .001)
-    expected = expected + adaptive_loss(reference(batch, ie, omega), clean, mask, .5, .001)
+    expected = masked_mse(prediction, target, mask).mean()
+    endpoint_prediction = reference(batch, ie, omega)
+    expected = expected + masked_mse(endpoint_prediction, rigid_align(clean, endpoint_prediction, mask), mask).mean()
+    expected = expected + StructureLoss().smooth_lddt(endpoint_prediction, clean, mask).mean()
     expected.backward()
     torch.testing.assert_close(loss, expected, atol=2e-6, rtol=2e-5)
     for actual, wanted in zip(tiny_model.parameters(), reference.parameters()):

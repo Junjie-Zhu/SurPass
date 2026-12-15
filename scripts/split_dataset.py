@@ -10,16 +10,16 @@ from pathlib import Path
 import numpy as np
 
 from src.data.sequence import sequence_key, clean_sequence
+from src.data.cache import load_structure
 
 
 def record_sequences(record, root):
     if record.get('path'):
-        with np.load(Path(root) / record['path'], allow_pickle=False) as archive:
-            return archive['sequences'].tolist()
+        return record.get('sequences') or load_structure(record, root)['sequences'].tolist()
     return [clean_sequence(s) for s in record['sequences']]
 
 
-def split_records(records, root, val_fraction=0.01, seed=42, clusters=None):
+def split_records(records, root, val_fraction=0.01, seed=42, clusters=None, min_val=1):
     parents = list(range(len(records)))
 
     def find(i):
@@ -50,7 +50,7 @@ def split_records(records, root, val_fraction=0.01, seed=42, clusters=None):
     if len(groups) < 2:
         raise ValueError("All structures form one connected sequence group; provide a separate validation dataset")
     random.Random(seed).shuffle(groups)
-    target, count, val_indices = max(1, round(len(records) * val_fraction)), 0, set()
+    target, count, val_indices = max(min_val, 1, round(len(records) * val_fraction)), 0, set()
     for group in groups[:-1]:
         if count >= target:
             break
@@ -70,6 +70,7 @@ def main(argv=None):
     parser.add_argument("--val-fraction", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--clusters", type=Path, help="Optional MMseqs representative<TAB>member table; IDs from sequences.fasta")
+    parser.add_argument('--min-val', type=int, default=1, help='Minimum desired validation records, preserving connected groups')
     args = parser.parse_args(argv)
     if not 0 < args.val_fraction < 1:
         parser.error("--val-fraction must be between 0 and 1")
@@ -94,7 +95,9 @@ def main(argv=None):
                     raise ValueError(f"Conflicting clusters for {member}")
                 clusters[member] = representative
                 clusters.setdefault(representative, representative)
-    train, val, groups = split_records(records, args.manifest.parent, args.val_fraction, args.seed, clusters)
+    train, val, groups = split_records(records, args.manifest.parent, args.val_fraction, args.seed, clusters, args.min_val)
+    if len(val) < args.min_val:
+        raise ValueError(f'Only {len(val)} validation records can be allocated; need {args.min_val}. Use more independent systems.')
     output = args.output or args.manifest.parent
     output.mkdir(parents=True, exist_ok=True)
     for name, rows in [("train", train), ("val", val)]:

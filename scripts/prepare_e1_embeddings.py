@@ -1,4 +1,4 @@
-"""Frozen Profluent-E1-600m, with local per-chain MSA context and versioned caches."""
+"""Frozen E1 single-sequence or per-chain MSA-context embeddings, with versioned caches."""
 
 import argparse
 import fcntl
@@ -139,7 +139,7 @@ def main(argv=None):
         return
     encode = load_e1(args.model, args.revision, args.device)
     dimension = None
-    for key, sequence, path, source in tqdm(jobs, desc='Profluent-E1 MSA embeddings'):
+    for key, sequence, path, source in tqdm(jobs, desc=f'Profluent-E1 {args.msa_mode} embeddings'):
         homologs = read_a3m(path, sequence) if path else []
         if args.msa_mode == 'provided' and not homologs:
             raise ValueError(f'{path}: provided MSA has no distinct homologs')
