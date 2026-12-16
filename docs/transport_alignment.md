@@ -1,10 +1,11 @@
 # Beckmann transport and rigid alignment
 
-The current code retains endpoint-only Kabsch alignment and the original BM
-interpolation. The proposed change concerns using prediction-aligned clean
-coordinates consistently in the transport path; that variant is still under
-discussion. This note distinguishes alignment of the path from alignment of
-the transport pseudo-target.
+The default keeps raw BM transport and the existing endpoint-only Kabsch
+alignment. Set `generative.remove_transport_rigid_motion=true` to remove
+whole-complex translation and rotation from the **output JVP** before building
+the stopped transport target. This option is off by default. Both modes retain
+the original interpolation and input tangent; neither fits clean coordinates
+to noise nor reuses the endpoint alignment in the transport branch.
 
 References: [the authors' BTM explanation](https://florentincdx.github.io/BTM-website/)
 and [SBM Algorithm 2, page 29](https://arxiv.org/pdf/2611.28286#page=29).
@@ -31,10 +32,11 @@ Sequence, mask and gamma remain fixed. u measures how the predicted endpoint
 changes when the input is displaced along v. Its shape and units match output
 coordinates. It is not an input-space displacement to add to I_s.
 
-The stopped target and transport loss are
+Let h=u for the default raw transport, or h=u_shape for the optional projection
+described below. The stopped target and transport loss are
 
 \[
-a=\operatorname{sg}(p+u),\qquad
+a=\operatorname{sg}(p+h),\qquad
 L_{tr}=\frac{1}{d}\|p-a\|_m^2,\qquad d=3\sum_i m_i.
 \]
 
@@ -43,22 +45,24 @@ need not be a physically valid protein conformation.
 
 ## The stopped gradient is essential
 
-Numerically, p-a=-u at the current parameters. Nevertheless, backward gives
+Numerically, p-a=-h at the current parameters. Nevertheless, backward gives
 
 \[
-\nabla_\theta L_{tr}=-\frac{2}{d}(D_\theta p)^\mathsf{T}u,
+\nabla_\theta L_{tr}=-\frac{2}{d}(D_\theta p)^\mathsf{T}h,
 \]
 
-with only observed residues entering the flattened inner product. This differs
-from ordinary differentiation through a squared-Jacobian penalty:
+with only observed residues entering the flattened inner product. For raw
+transport, this differs from ordinary differentiation through a squared-Jacobian
+penalty:
 
 \[
 \nabla_\theta(\|u\|_m^2/d)=\frac{2}{d}(D_\theta u)^\mathsf{T}u.
 \]
 
-Holding the whole target fixed avoids second derivatives through u. The code
-uses a forward-mode coordinate JVP and an ordinary backward through p. Reading
-the numeric loss as a standard Jacobian regularizer would miss its update rule.
+Holding the whole target fixed avoids second derivatives through u and any
+derivatives through the optional rigid-motion solve. The code uses a forward-mode
+coordinate JVP and an ordinary backward through p. Reading the numeric loss as a
+standard Jacobian regularizer would miss its update rule.
 
 ## Why this supports one-step generation
 
@@ -108,30 +112,61 @@ not their missing correspondence.
 | Align x to p_end for endpoint MSE only | Removes arbitrary experimental-label pose | Keep |
 | Apply the endpoint fit to the transport target alone | Rotates a target already in p's frame | Incorrect reuse |
 | Rotate p and p+u by the same fixed/stopped rotation | Preserves their difference norm and stopped update | Equivalent, unnecessary |
-| Independently fit p+u to p | Removes rigid components of their discrepancy | A different transport update |
+| Independently fit p+u to p | Removes a finite rigid discrepancy | Different nonlinear update; not implemented |
+| Project u perpendicular to rigid motion at p | Removes infinitesimal output pose changes | Implemented, opt-in |
 | Replace x with endpoint-aligned x only in v | v stops matching the derivative of the existing interpolant | Inconsistent |
-| Rebuild x, I_s, v and both branches using a prediction-dependent fit | Changes the interpolation coupling/current | Proposed variant; requires a precise path definition |
+| Rebuild x, I_s, v and both branches using a prediction-dependent fit | Changes the interpolation coupling/current | Not implemented |
 
 A counterexample to reusing the endpoint fit: set u=0. The target is exactly p
 and transport loss is zero. Rotating that target alone by an unrelated endpoint
 fit generally creates an error from an already matching pair.
 
-## What an independent transport fit removes
+## Practical rigid-motion projection
 
-For centered row-coordinate matrices, take u=p Omega with Omega skew-symmetric.
-Then p+epsilon*u is an infinitesimal rotation of p. Raw coordinate discrepancy is
-first order in epsilon. A fitted comparison removes that first-order change.
-Thus independently fitted transport changes the consistency condition from
-"the same endpoint coordinates" to "the same endpoint shape up to pose".
+Using only observed residues, compute the means p_bar and u_bar, and let
+r_i=p_i-p_bar. Fit one translational velocity a and angular velocity omega:
 
-That may be an interesting protein-specific objective, but the finite fitted
-target is a different nonlinear stopped update. A more explicit alternative is
-to project the output tangent onto its rotation-free component before building
-the target. This also needs a shape-space formulation and validation. If a
-gauge-fixing fit is instead put inside T for the JVP, its derivatives become
-part of the map; freezing that fit defines another local rule. Degenerate crops
-require care when differentiating fits. These changes are not needed for the
-present plain-BM trial.
+\[
+\min_{a,\omega}\sum_i m_i\|u_i-a-\omega\times r_i\|^2.
+\]
+
+Centering gives a=u_bar. The remaining 3-by-3 normal equation is
+
+\[
+A=\sum_i m_i(\|r_i\|^2 I-r_i r_i^\mathsf T),\quad
+b=\sum_i m_i r_i\times(u_i-\bar u),\quad \omega=A^+b.
+\]
+
+Here A^+ is the symmetric pseudoinverse. The implementation uses float32
+(float64 for double inputs), disables autocast for the solve, and discards
+eigenvalues below 1e-6 times the largest absolute eigenvalue. This handles
+collapsed, collinear and short crops without inverting a singular matrix.
+Finally,
+
+\[
+u_{rigid,i}=\bar u+\omega\times r_i,\qquad
+u_{shape,i}=u_i-u_{rigid,i},\qquad
+a_{target}=\operatorname{sg}(p+u_{shape}).
+\]
+
+There is **one fit for the entire complex**, not one per chain. The projection
+removes the component representing global translation/rotation; size changes,
+internal deformations and changes in relative chain placement remain. In
+particular, uniform expansion u_i=k*r_i is retained. It does not normalize
+radius of gyration or align a vector field with a structure using Kabsch.
+
+This is an infinitesimal projection at p. A finite Kabsch fit of p+u to p would
+give a different target because a rotational tangent is only the first-order
+term of a finite rotation. The endpoint Kabsch matrix is not used in this solve.
+
+The rotational construction is the 3D angular-vector form of the vertical
+projection in [Nava-Yazdani et al. (2020), Section 2.1, Lemma 1(a), Eq. (2)](
+https://doi.org/10.1007/s10851-020-00945-w).
+[Geomstats `PreShapeBundle.vertical_projection`](https://github.com/geomstats/geomstats/blob/main/geomstats/geometry/pre_shape.py)
+implements the equivalent Sylvester-equation formulation. We borrow the
+rotational projection, **not Kendall shape-space scale normalization**. Combining
+this projection with BM's stopped transport target is our experimental protein
+adaptation, not an algorithm or correctness guarantee from those references.
 
 ## Compatibility of the current two terms
 
@@ -149,16 +184,44 @@ a Kabsch matrix. This is a function-level observation; SurPass's Cartesian
 network is not guaranteed to be exactly rotation-equivariant.
 
 If Q depends on y, DTprime additionally contains T(y) DQ(y)[v]. Raw BM retains
-these orientation changes in its consistency update. An aligned transport loss
-would remove some of them. This is an extra orientation-consistency constraint,
-not a contradiction between the present endpoint and transport terms.
+these orientation changes in its consistency update. The optional projection
+removes this infinitesimal rigid contribution and keeps the remaining tangent
+in the corresponding output frame. This changes transport consistency to ignore
+output pose motion. It does not make the Cartesian network exactly equivariant.
 
 ## Code correspondence
 
-- `src/generative/beckmann.py`: shared interpolants, raw model JVP and stopped target.
-- `src/losses/structure.py`: raw transport MSE and endpoint-only rigid alignment.
-- `src/losses/geometry.py`: masked proper whole-complex Kabsch without fit gradients.
+- `src/generative/beckmann.py`: shared interpolants, model JVP, optional projection
+  and stopped target.
+- `src/losses/structure.py`: transport MSE against the supplied stopped target,
+  and endpoint-only rigid alignment.
+- `src/losses/geometry.py`: `split_rigid_motion` and masked whole-complex Kabsch,
+  both without fit gradients.
 
 The JVP and matching prediction must use the same arithmetic/backend, mask and
 scale. Our Å/16 Cartesian channels are differentiated as part of the full map;
 both prediction and tangent return in physical nm.
+
+`bm_transport_mse` reports the residual actually used (projected when enabled),
+before optional residual normalization/gradient balancing. The enabled mode also
+logs `bm_transport_unprojected_mse` and `bm_transport_removed_rigid_mse`. Up to
+floating-point error, the unprojected MSE is the sum of the projected and removed
+MSEs because the two components are orthogonal. All use the same residue mask,
+3N normalization and optional structure weights.
+
+## Running the comparison
+
+```bash
+# Baseline: raw transport; the new setting defaults to false.
+bash scripts/run_pdb_trial.sh train
+
+# Second trial: fresh run with output-JVP rigid-motion removal.
+OUTPUT_DIR=outputs/pdb_trial_bm_projected bash scripts/run_pdb_trial.sh train \
+  generative.remove_transport_rigid_motion=true
+```
+
+Use the same embedding-directory/MSA settings for both trials. The independent
+endpoint setting `losses.rigid_alignment=true` stays enabled in both. The new
+flag is saved in each run's config/checkpoint and printed at startup. Strict
+resume rejects switching it mid-run; older checkpoints without the flag are
+treated as false. Inference and model architecture are unchanged.

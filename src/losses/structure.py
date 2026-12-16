@@ -90,7 +90,8 @@ class StructureLoss:
 
     def beckmann(self, transport_prediction, stopped_target, endpoint_prediction, clean, mask, weights=None,
                  head_features=None, output_scale=1., synchronize_balance=False):
-        # Do NOT rigidly align the transport target: its coordinates and JVP share one frame.
+        # BM supplies sg(prediction + raw/projected JVP) in the prediction frame.
+        # No additional Kabsch fit of that target, or reuse of the endpoint fit.
         stopped_target = stopped_target.detach()
         endpoint_target = rigid_align(clean, endpoint_prediction, mask) if self.rigid_alignment else clean.detach()
         transport_mse = masked_mse(transport_prediction, stopped_target, mask)

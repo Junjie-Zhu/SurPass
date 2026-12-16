@@ -332,7 +332,7 @@ remain available for mixed datasets; ordinary PDB records have unit weight.
 
 See [the detailed transport/alignment analysis](transport_alignment.md) for the
 stopped gradient, frame distinction, and shared versus independent fits. The
-trial keeps raw transport and endpoint-only alignment.
+default trial keeps raw transport and endpoint-only alignment.
 
 `J_T(I_t)(x-z)` is a Jacobian-vector product: the directional change in the
 predicted endpoint when the input moves toward the sampled structure. BM wants
@@ -347,6 +347,33 @@ Although the numerical residual is `-J_T(x-z)`, this is **not** ordinary backpro
 through a squared Jacobian penalty: differentiation reaches only the prediction
 branch. This avoids second derivatives and implements the stopped map update.
 Transport alone admits constant maps; the boundary term prevents that collapse.
+
+### Optional pose-insensitive transport
+
+`generative.remove_transport_rigid_motion` defaults to **false**. For a second,
+fresh trial, enable it in a separate output directory:
+
+```bash
+OUTPUT_DIR=outputs/pdb_trial_bm_projected bash scripts/run_pdb_trial.sh train \
+  generative.remove_transport_rigid_motion=true
+```
+
+This fits and subtracts one global translational/angular velocity from the
+output JVP, around the predicted coordinates. The stopped target becomes
+`sg(prediction + shape_jvp)`. The interpolant and input tangent `x-z` stay the
+same. Endpoint MSE independently keeps `losses.rigid_alignment=true`; its Kabsch
+fit is not reused. Global size, internal deformation and relative chain motion
+remain in transport. The geometry and references are in the
+[detailed analysis](transport_alignment.md#practical-rigid-motion-projection).
+This is an experimental BM adaptation.
+
+With projection enabled, `bm_transport_mse` is the projected residual. Two extra
+diagnostics, `bm_transport_unprojected_mse` and
+`bm_transport_removed_rigid_mse`, show the raw and removed components. Optional
+paper weighting below applies to the projected residual when enabled. The flag
+is saved in the run configuration; switching it requires a fresh run rather
+than resuming the baseline checkpoint. Keep the same embedding/MSA settings
+across the comparison.
 
 ### Optional paper-style weighting
 

@@ -65,6 +65,10 @@ def _check_resume(config, saved):
     saved = {**saved, 'model': {**saved['model'], 'attention_backend': saved['model'].get('attention_backend', 'auto')}}
     for recipe in (config, saved):
         recipe['model'].setdefault('coordinate_scale_angstrom', 10.0)
+        if recipe['generative']['name'] == 'beckmann':
+            # Missing in older recipes means the same raw-transport baseline.
+            recipe['generative'] = {**recipe['generative']}
+            recipe['generative'].setdefault('remove_transport_rigid_motion', False)
     for key in ("model", "generative", "optimizer", "seed", "data", "auxiliary", "losses"):
         if config.get(key) != saved.get(key):
             raise ValueError(f"Resume requires unchanged {key} settings; use the checkpoint's config.yaml")
@@ -159,7 +163,9 @@ def run(config):
         OmegaConf.save(config, output / "config.yaml")
         print(f"{config.generative.name}: {sum(p.numel() for p in core.parameters()):,} parameters; "
               f"{len(train_dataset)} training models; device={device}; ranks={world_size}; "
-              f"attention={core.attention_backend}" + (' (BM loss: explicit)' if is_beckmann else ''), flush=True)
+              f"attention={core.attention_backend}" +
+              (f' (BM loss: explicit; transport rigid-motion removal: {method.remove_transport_rigid_motion})'
+               if is_beckmann else ''), flush=True)
     accumulate = config.train.accumulate_grad_batches
     for epoch in range(start_epoch, config.train.epochs):
         train_dataset.set_epoch(epoch)

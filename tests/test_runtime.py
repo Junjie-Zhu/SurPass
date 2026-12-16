@@ -21,8 +21,8 @@ def tiny_config(root, method):
         "train.batch_size=1", "train.accumulate_grad_batches=2", "train.precision=float32", "optimizer.warmup_steps=0"])
 
 
-@pytest.mark.parametrize("method", ["flow_matching", "beckmann"])
-def test_prepare_train_resume_and_fasta_inference(tmp_path, method):
+@pytest.mark.parametrize('method,remove_rigid', [('flow_matching', False), ('beckmann', False), ('beckmann', True)])
+def test_prepare_train_resume_and_fasta_inference(tmp_path, method, remove_rigid):
     raw = tmp_path / "raw"
     raw.mkdir()
     for i, sequences in enumerate([["ACDE", "FGHI"], ["KLMNP"], ["QRSTVW"], ["WYACD"]]):
@@ -30,6 +30,8 @@ def test_prepare_train_resume_and_fasta_inference(tmp_path, method):
     prepare(["--input", str(raw), "--output", str(tmp_path / "data"), "--workers", "1", "--structure-backend", "legacy", "--min-sequence-length", "1"])
     split(["--manifest", str(tmp_path / "data" / "manifest.jsonl"), "--val-fraction", "0.25"])
     config = tiny_config(tmp_path, method)
+    if method == 'beckmann':
+        config.generative.remove_transport_rigid_motion = remove_rigid
     train(config)
     summary = json.loads((tmp_path / 'run' / 'dataset_summary.json').read_text())
     assert summary['train']['records'] == 3 and summary['validation']['records'] == 1
@@ -37,6 +39,8 @@ def test_prepare_train_resume_and_fasta_inference(tmp_path, method):
     assert summary['batching']['nominal_global_batch_size'] == 2
     assert summary['batching']['optimizer_steps_per_epoch'] == 2
     first = torch.load(tmp_path / "run" / "last.pt", weights_only=False)
+    if method == 'beckmann':
+        assert first['config']['generative']['remove_transport_rigid_motion'] is remove_rigid
     assert first["epoch"] == 0 and first["global_step"] == 2
     config.resume = str(tmp_path / "run" / "last.pt")
     config.train.epochs = 2

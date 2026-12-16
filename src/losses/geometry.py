@@ -1,6 +1,44 @@
-"""Whole-complex SO(3) augmentation and stopped, proper Kabsch label alignment."""
+"""Whole-complex pose operations: augmentation, Kabsch fit and tangent projection."""
 
 import torch
+
+
+@torch.no_grad()
+def split_rigid_motion(coords, tangent, mask):
+    """Split [B,N,3] output tangents into global rigid motion and shape change.
+
+    Fit min_(a,omega) sum_i mask_i ||u_i-a-omega×(p_i-mean(p))||².
+    The angular normal equation is A*omega=sum_i r_i×(u_i-mean(u)),
+    A=sum_i (||r_i||² I-r_i*r_i^T). One fit covers the entire complex.
+
+    The pseudoinverse handles collapsed/collinear/short crops. Translation and
+    rotation are removed; scale, internal and relative-chain motions remain.
+    Use only inside the stopped BM target: no derivatives through this solve.
+    This is the 3D angular-vector form of the rotational vertical projection in
+    Nava-Yazdani et al. (2020), Sec. 2.1, Lemma 1, doi:10.1007/s10851-020-00945-w.
+    We do not apply Kendall shape-space scale normalization.
+    """
+    if coords.ndim != 3 or coords.shape[-1] != 3 or tangent.shape != coords.shape or mask.shape != coords.shape[:-1]:
+        raise ValueError('Expected coordinates/tangent [B,N,3] and mask [B,N]')
+    dtype = torch.float64 if torch.float64 in (coords.dtype, tangent.dtype) else torch.float32
+    with torch.autocast(coords.device.type, enabled=False):
+        valid = mask[..., None].bool()
+        # Ignore padded values even if a caller supplied nonfinite padding.
+        p = torch.where(valid, coords.to(dtype), 0.)
+        u = torch.where(valid, tangent.to(dtype), 0.)
+        weight = valid.to(dtype)
+        count = weight.sum(1, keepdim=True).clamp_min(1)
+        r = (p - p.sum(1, keepdim=True) / count) * weight
+        translation = u.sum(1, keepdim=True) / count
+        w = (u - translation) * weight
+        identity = torch.eye(3, dtype=dtype, device=coords.device)[None]
+        inertia = (r.square().sum((1, 2))[:, None, None] * identity
+                   - r.transpose(1, 2) @ r)
+        torque = torch.cross(r, w, dim=-1).sum(1)
+        omega = (torch.linalg.pinv(inertia, hermitian=True, rtol=1e-6) @ torque[..., None]).squeeze(-1)
+        rotation = torch.cross(omega[:, None].expand_as(r), r, dim=-1)
+        rigid = (translation + rotation) * weight
+        return rigid, (u - rigid) * weight
 
 
 def centered_random_rotation(coords, generator=None):

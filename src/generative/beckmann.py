@@ -4,6 +4,7 @@ At a FIXED boundary level gamma, T(x; sequence, gamma) is independent of interpo
 I_t=(1-t)z+t*x; transport target=sg(T(I_t)+J_T(I_t)(x-z)).
 Algorithm 2: equal logit-normal/late-uniform transport times; half-diagonal boundary.
 One-step inference evaluates T(z; sequence, read_anchor).
+Optional output-JVP rigid-motion removal changes the stopped target only.
 """
 
 import torch
@@ -11,12 +12,15 @@ import torch
 from src.generative.common import center, gaussian_like
 from src.model.attention import exact_attention
 from src.losses.structure import StructureLoss
+from src.losses.coordinates import masked_mse, weighted_mean
+from src.losses.geometry import split_rigid_motion
 
 
 class BeckmannMap:
     def __init__(self, noise_scale=1.0, anchor_min=0.8, read_anchor=0.9,
                  time_mean=-1.2, time_std=1.0, late_time_min=0.3,
-                 late_time_probability=0.5, boundary_diagonal_probability=0.5, loss_config=None):
+                 late_time_probability=0.5, boundary_diagonal_probability=0.5,
+                 remove_transport_rigid_motion=False, loss_config=None):
         if not 0 <= anchor_min <= read_anchor <= 1:
             raise ValueError("Require 0 <= anchor_min <= read_anchor <= 1")
         if noise_scale <= 0 or time_std <= 0:
@@ -29,6 +33,7 @@ class BeckmannMap:
         self.time_mean, self.time_std = time_mean, time_std
         self.late_time_min, self.late_time_probability = late_time_min, late_time_probability
         self.boundary_diagonal_probability = boundary_diagonal_probability
+        self.remove_transport_rigid_motion = remove_transport_rigid_motion
         self.structure_loss = StructureLoss(**dict(loss_config or {}))
 
     def sample_times(self, count, device):
@@ -61,6 +66,15 @@ class BeckmannMap:
         with torch.no_grad():
             value, tangent = torch.func.jvp(lambda coords: core(batch, coords, anchor),
                                             (xt,), (clean - noise,))
+            projection_terms = {}
+            if self.remove_transport_rigid_motion:
+                rigid, shape = split_rigid_motion(value, tangent, mask)
+                weights = batch.get('structure_weight')
+                zero = torch.zeros_like(tangent)
+                projection_terms = {
+                    'bm_transport_unprojected_mse': weighted_mean(masked_mse(tangent, zero, mask), weights),
+                    'bm_transport_removed_rigid_mse': weighted_mean(masked_mse(rigid, zero, mask), weights)}
+                tangent = shape
             target = (value + tangent).detach()
         # One wrapped forward for both terms, including in distributed training.
         paired = {key: torch.cat([value, value], 0) for key, value in batch.items()
@@ -78,11 +92,12 @@ class BeckmannMap:
             if hook is not None:
                 hook.remove()
         transport_prediction, endpoint_prediction = prediction.chunk(2, 0)
-        return self.structure_loss.beckmann(transport_prediction, target, endpoint_prediction, clean, mask,
-                                            batch.get('structure_weight'),
-                                            head_features=head_features[0] if head_features else None,
-                                            output_scale=core.coordinate_scale_angstrom / 10.0 if head_features else 1.,
-                                            synchronize_balance=core.training and torch.is_grad_enabled())
+        loss, terms = self.structure_loss.beckmann(
+            transport_prediction, target, endpoint_prediction, clean, mask, batch.get('structure_weight'),
+            head_features=head_features[0] if head_features else None,
+            output_scale=core.coordinate_scale_angstrom / 10.0 if head_features else 1.,
+            synchronize_balance=core.training and torch.is_grad_enabled())
+        return loss, {**terms, **projection_terms}
 
     @torch.no_grad()
     def sample(self, model, features, steps=1, generator=None):

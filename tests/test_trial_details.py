@@ -82,8 +82,10 @@ def test_final_layer_balance_matches_actual_autograd(normalize):
     torch.testing.assert_close(loss, val)
 
 
-def test_algorithm2_optional_weighting_supports_jvp_backward_and_validation(tiny_model, batch):
-    method = BeckmannMap(loss_config={'bm_normalize_transport': True, 'bm_balance_gradients': True})
+@pytest.mark.parametrize('remove_rigid', [False, True])
+def test_algorithm2_optional_weighting_supports_jvp_backward_and_validation(tiny_model, batch, remove_rigid):
+    method = BeckmannMap(remove_transport_rigid_motion=remove_rigid,
+                         loss_config={'bm_normalize_transport': True, 'bm_balance_gradients': True})
     loss, terms = method.loss(tiny_model, batch)
     loss.backward()
     assert tiny_model.output.weight.grad.isfinite().all()

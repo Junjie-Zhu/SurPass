@@ -34,6 +34,10 @@ inter-chain branches for this trial. Annotation/confidence losses are disabled.
 Each checkpoint round saves five fixed-seed validation GT/generated pairs and
 periodic/latest checkpoints; no loss-selected best model is written.
 
+Output-JVP rigid-motion removal is off by default. For the optional
+pose-insensitive transport trial, set `generative.remove_transport_rigid_motion=true`
+in a fresh output directory; endpoint MSE retains its separate Kabsch alignment.
+
 See **[the complete PDB trial pipeline and loss equations](docs/pdb_trial.md)**.
 
 ```bash

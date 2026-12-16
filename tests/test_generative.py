@@ -59,9 +59,10 @@ def test_full_coordinate_jvp_matches_finite_difference(tiny_model, batch):
     torch.testing.assert_close(tangent, difference, atol=2e-4, rtol=.01)
 
 
-def test_beckmann_stopped_gradient_matches_reference(tiny_model, batch):
+@pytest.mark.parametrize('remove_rigid', [False, True])
+def test_beckmann_stopped_gradient_matches_reference(tiny_model, batch, remove_rigid):
     reference = copy.deepcopy(tiny_model)
-    method = BeckmannMap()
+    method = BeckmannMap(remove_transport_rigid_motion=remove_rigid)
     torch.manual_seed(123)
     loss, _ = method.loss(tiny_model, batch)
     loss.backward()
@@ -77,6 +78,20 @@ def test_beckmann_stopped_gradient_matches_reference(tiny_model, batch):
     it = (1 - t[:, None, None]) * z + t[:, None, None] * clean
     ie = (1 - end[:, None, None]) * z + end[:, None, None] * clean
     prediction, jvp = torch.func.jvp(lambda x: reference(batch, x, omega), (it,), (clean - z,))
+    if remove_rigid:
+        # Independent reference: fit all six rigid modes directly with a 3N×6
+        # least-squares system, rather than the implementation's inertia solve.
+        shape = torch.zeros_like(jvp)
+        with torch.no_grad():
+            for b, valid in enumerate(mask):
+                p = prediction[b, valid].double()
+                u = jvp[b, valid].double()
+                eye = torch.eye(3, dtype=p.dtype)
+                rotations = torch.stack([torch.cross(axis.expand_as(p), p, dim=-1) for axis in eye], -1)
+                design = torch.cat([eye.expand(len(p), -1, -1), rotations], -1).reshape(-1, 6)
+                fitted = design @ torch.linalg.lstsq(design, u.reshape(-1, 1)).solution
+                shape[b, valid] = (u - fitted.reshape(-1, 3)).float()
+        jvp = shape
     target = prediction.detach() + jvp.detach()
     expected = masked_mse(prediction, target, mask).mean()
     endpoint_prediction = reference(batch, ie, omega)
