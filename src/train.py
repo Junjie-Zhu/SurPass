@@ -21,6 +21,7 @@ from src.generative import build_generative
 from src.model.surpass import SurPass
 from src.objective import TrainingObjective
 from src.utils.config import load_config
+from src.utils.dataset_summary import build_dataset_summary, print_dataset_summary
 from src.utils.validation_samples import save_validation_samples
 from src.utils.training import EMA, atomic_save, restore_rng, rng_state, seed_everything, setup_device, to_device
 
@@ -110,6 +111,10 @@ def run(config):
         validation = DataLoader(Subset(val_dataset, list(range(rank, len(val_dataset), world_size))),
                                 batch_size=config.train.batch_size, num_workers=config.data.num_workers,
                                 collate_fn=collate_samples, pin_memory=device.type == "cuda")
+    if rank == 0:
+        summary = build_dataset_summary(config, train_dataset, val_dataset, plm_recipe, world_size, loader)
+        (output / 'dataset_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+        print_dataset_summary(summary)
     model_options = dict(config.model)
     model_options.setdefault('coordinate_scale_angstrom', 10.0)  # Legacy recipes used direct nm channels.
     core = SurPass(**model_options).to(device)

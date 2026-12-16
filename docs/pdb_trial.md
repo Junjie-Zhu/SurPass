@@ -3,8 +3,8 @@
 The default `configs/train.yaml` now runs **plain Beckmann maps + smooth Cα lDDT**
 on prepared protein structures. The model uses standard gated self-attention over
 all residues (`chain_gated: false`), with no separate intra/inter-chain attention
-branches and no chain-count filter. The residue crop budget remains 256; large
-assemblies are cropped rather than rejected based on their number of chains.
+branches and no chain-count filter. The residue crop budget remains 256. Entry/
+assembly size caps exclude oversized structures before coordinate parsing and expansion.
 Existing relative-chain/position and smooth geometry biases remain in the model.
 
 ## Run the pipeline
@@ -39,8 +39,11 @@ The downloader follows IDPFold2's experiment-type/resolution filtering: only
 with a reported resolution **strictly below 5 Å**. Exactly 5 Å, missing/invalid
 resolution, NMR, other experimental methods and computed/integrative models are
 excluded. EM uses PDB's `ELECTRON MICROSCOPY` method category, matching IDPFold2's
-coarse EM selection. There is no upper or lower chain-count filter.
-It freezes IDs, experiment methods and the resolution cutoff in
+coarse EM selection. There is no upper or lower chain-count filter. Download
+queries cap deposited models and candidate assemblies at **10,000 total polymer
+residues** and **100,000 atoms**. These include all polymer types, not only the
+protein chains eventually retained for training.
+It freezes IDs, experiment methods, size caps and the resolution cutoff in
 `raw/selection.json` and `raw/selected_ids.txt`, downloads compressed mmCIF,
 validates gzip/mmCIF contents, retries transient HTTP failures with rate limiting,
 and logs checksums/statuses. Repeating a command reuses completed downloads.
@@ -55,12 +58,55 @@ When preparing a downloader output directory, only IDs in its current
 but do not enter the prepared manifest. A separate local mirror without a
 selection snapshot is read as supplied, without a new metadata search.
 
-Preparation uses AtomWorks's first available biological assembly, includes all
+Preparation uses AtomWorks's first available biological assembly, retains usable
 protein chains, and excludes unresolved Cα from coordinate labels. Choose another
 assembly policy through `python -m scripts.prepare_dataset --assembly all|asym|ID`.
 `--all-models` is available for NMR models; the first model is used otherwise.
 The script optionally prepares downloads directly with `download_pdb
 --prepare-output ...`, or preprocessing can be run separately as above.
+
+### Entry size and usable chain filters
+
+| Setting | Default | Applied at |
+| --- | --- | --- |
+| `MAX_ENTRY_RESIDUES` / `--max-entry-residues` | 10,000 | Download query, local deposited/expanded assembly check, prepared model |
+| `MAX_ENTRY_ATOMS` / `--max-entry-atoms` | 100,000 | Download query, local atom/assembly expansion check |
+| `MAX_FILE_MB` / `--max-file-mb` | 64 MiB | Compressed and decompressed local input size before parsing |
+| `MIN_SEQUENCE_LENGTH` / `--min-sequence-length` | 20 | Full chain sequence and minimum observed, valid Cα count |
+| `MAX_SEQUENCE_LENGTH` / `--max-sequence-length` | 2048 | Full chain sequence, preparation and E1 input selection |
+
+The sequence interval is **inclusive**, with no truncation to make a chain fit.
+CIF metadata and atom rows are streamed before AtomWorks. Assembly operator
+counts include Cartesian products and copies, preventing a small asymmetric
+unit from expanding into an enormous complex. PDB files use a conservative
+BIOMT expansion estimate; the normal trial downloads mmCIF. Exact checks are
+repeated on the extracted protein model. Size checks precede chain filtering.
+
+Full polymer sequences retain missing-residue positions for E1 indexing, but
+sequence length alone never establishes a usable target. A retained chain must
+have at least 20 finite, uniquely mapped Cα atoms, matching its sequence labels,
+and non-collapsed coordinates. Empty, unknown-only, unmapped, too short/long, or
+almost entirely unobserved chains are discarded. No coordinates are imputed.
+Surviving chains retain their relative placement and are renumbered consecutively;
+the result may be a subcomplex if other chains were excluded. If no chains
+survive, the whole model is discarded. Dropped chains cannot enter the generated
+FASTA or the training manifest.
+
+`prepared/rejected.jsonl` records expected size exclusions and chain/model
+rejections; `errors.jsonl` records parsing failures. `preparation_summary.json`
+records counts and the limits used. Cache recipes include the filters, so changes
+rebuild old caches. A changed manifest invalidates old train/validation splits;
+rerun `split`. If all targets are discarded, manifest/FASTA are cleared and
+preparation stops, preventing an old dataset from being reused accidentally.
+
+Override limits consistently across stages, for example:
+
+```bash
+MAX_ENTRY_RESIDUES=6000 MAX_ENTRY_ATOMS=60000 bash scripts/run_pdb_trial.sh download
+MAX_ENTRY_RESIDUES=6000 MAX_ENTRY_ATOMS=60000 bash scripts/run_pdb_trial.sh prepare
+```
+
+Existing download snapshots with changed size limits need `--refresh-selection`.
 
 ### E1 with local MSAs
 
@@ -99,6 +145,28 @@ an MSA, even if `MSA_DIR` is set. `auto` allows missing MSAs and can run without
 module. Choose one extraction recipe per directory. For GPU embedding shards,
 run distinct `EMBED_SHARD=0 ... N-1 EMBED_SHARDS=N` commands and wait for every
 shard to finish before training. Each default shard loads frozen E1 independently.
+
+The wrapper explicitly selects **E1** and passes the prepared manifest through
+`--manifest`. Before loading E1 weights, it validates the referenced coordinate
+targets and accepts only their sequence hashes. Standalone extraction can pass
+the same option:
+
+```bash
+python -m scripts.prepare_e1_embeddings \
+  --fasta data/pdb_trial/prepared/sequences.fasta \
+  --manifest data/pdb_trial/prepared/manifest.jsonl \
+  --output data/pdb_trial/embeddings_e1_single --msa-mode single
+```
+
+E1 also filters full FASTA chains to 20–2048 residues and drops empty, invalid,
+or unknown-only sequences before looking for MSAs/loading model weights. FASTA
+entries absent from the manifest are discarded. Empty/invalid targets in an old
+manifest cause a clear error to rerun preparation; they are never embedded as
+sequence-only training targets. Rejections are written to
+`rejected_sequences_shard_NNNN.jsonl`. Bare FASTA has no coordinate evidence;
+`--manifest` provides that check. The default 2048-residue window fits each
+accepted query in one pass. Limits are part of the extraction recipe: use a
+fresh embedding directory when changing an old recipe.
 
 For each chain independently, A3M insertion columns are removed and homologs
 are aligned to query positions to select matching windows. Gaps are then removed
@@ -262,6 +330,10 @@ remain available for mixed datasets; ordinary PDB records have unit weight.
 
 ### What transport training does
 
+See [the detailed transport/alignment analysis](transport_alignment.md) for the
+stopped gradient, frame distinction, and shared versus independent fits. The
+trial keeps raw transport and endpoint-only alignment.
+
 `J_T(I_t)(x-z)` is a Jacobian-vector product: the directional change in the
 predicted endpoint when the input moves toward the sampled structure. BM wants
 the endpoint map to be constant along its autonomous probability current. The
@@ -329,6 +401,16 @@ validation examples and sampling seeds are used at each round; preview generatio
 restores training RNG state. A custom validation set smaller than five exports
 all available examples without duplicating them; the supplied pipeline enforces
 at least five.
+
+At startup, rank 0 prints train/validation dataset statistics and saves
+`dataset_summary.json`: structure/sequence-only/coordinate-target counts,
+unique structure sources and chain sequences, monomer/dimer/multimer counts,
+full chain sequence and observed Cα length statistics, crop settings, embedding
+recipe, preparation recipes, and nominal global batch/optimizer steps per epoch.
+Counts describe the full manifests before cropping and distributed/source
+sampling; chain instances include repeated conformers and assembly copies.
+Summary generation reads manifest/FASTA metadata without sampling the dataset,
+loading coordinate/embedding caches or consuming training RNG.
 
 `config.yaml` and `metrics.jsonl` record settings and individual train/validation
 losses. **There is no loss-selected best checkpoint and no `best.pt` is written.**

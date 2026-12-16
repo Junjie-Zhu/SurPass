@@ -108,6 +108,18 @@ as an automatic fallback. Rebuild caches with AtomWorks for production training.
 `errors.jsonl` records per-file preparation failures. Missing parser dependencies
 fail before processing starts.
 
+Entries/assemblies are capped at **10,000 total polymer residues / 100,000 atoms**.
+Local input is capped at 64 MiB compressed and decompressed. A streaming metadata
+check rejects oversized assembly expansions before AtomWorks runs. Each retained
+protein chain needs a full sequence of **20–2048 residues inclusive**, at least
+20 valid mapped Cα atoms, and non-collapsed coordinates. Unusable chains are
+removed; models with no usable chains are discarded. FASTA is generated only
+from retained coordinate-backed chains. `rejected.jsonl` and
+`preparation_summary.json` record filtering and limits. A changed preparation
+manifest invalidates old train/validation splits. The trial wrapper exposes
+`MAX_ENTRY_RESIDUES`, `MAX_ENTRY_ATOMS`, `MAX_FILE_MB`, `MIN_SEQUENCE_LENGTH`, and
+`MAX_SEQUENCE_LENGTH` for explicit overrides.
+
 Outputs are `manifest.jsonl`, `structures/*.npz`, `sequences.fasta`, and
 `errors.jsonl`. Cached/exported coordinates are Å; physical geometry and losses
 use nm. Learned Cartesian inputs are **Å/16**, and the head outputs are multiplied
@@ -125,13 +137,19 @@ extracts only final-query residue embeddings using its official batch preparer.
 It neither pairs chain MSAs nor searches databases. Existing searches can be
 renamed/mapped to these sequence hashes.
 
-Default extraction uses windows of 4096 residues, overlap 256, up to 32 homologs,
+Default extraction accepts only full sequences of 20–2048 residues, using windows
+of 2048 residues, overlap 256, up to 32 homologs,
 and a total budget of 16384 query/context tokens. Context selection is seeded and
 overlap embeddings are averaged. `--msa-mode provided` is strict: absent MSAs,
 MSAs without distinct homologs, and windows with no fitting context raise errors.
 Use `--msa-mode auto` for an explicitly allowed single-sequence fallback, or
 `--msa-mode single` for an ablation. More context costs GPU memory; adjust
 `--max-tokens`, `--max-homologs`, and `--window` to the available hardware.
+Empty/invalid/out-of-range/unknown-only FASTA chains are rejected before E1 loads.
+The trial wrapper passes `--manifest` to verify coordinate targets and constrain
+embedding extraction to sequences in the prepared dataset. Standalone extraction
+should supply it as well when generating training features. Rejection reports
+are `rejected_sequences_shard_NNNN.jsonl` inside the embedding directory.
 
 Extraction supports `--shard 0 --num-shards 4` (one distinct shard per GPU).
 Caches have shape `[L,1280]`, float16, plus per-sequence MSA fingerprints and a

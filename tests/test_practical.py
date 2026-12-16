@@ -67,7 +67,7 @@ def test_structure_crop_masks_whole_pair_labels_and_negative_coordinates(tmp_pat
     raw.mkdir()
     write_ca(raw / 'dimer.cif', ['ACDE', 'GHIK'], np.arange(24).reshape(8, 3))
     prepare(['--input', str(raw), '--output', str(tmp_path / 'data'), '--workers', '1',
-             '--structure-backend', 'legacy'])
+             '--structure-backend', 'legacy', '--min-sequence-length', '1'])
     path = tmp_path / 'data' / 'manifest.jsonl'
     record = json.loads(path.read_text())
     record['interactions'] = [dict(chains=[0, 1], label=1)]
@@ -218,7 +218,7 @@ def test_e1_cache_rejects_changed_msa_without_loading_weights(tmp_path, monkeypa
         return lambda query, context: np.ones((len(query), 5), dtype=np.float32)
     monkeypatch.setattr(prep, 'load_e1', load)
     args = ['--fasta', str(fasta), '--output', str(tmp_path / 'emb'), '--msa-dir', str(msa),
-            '--device', 'cpu', '--window', '5', '--overlap', '2', '--max-tokens', '16']
+            '--device', 'cpu', '--window', '5', '--overlap', '2', '--max-tokens', '16', '--min-sequence-length', '1']
     prep.main(args)
     prep.main(args)
     assert len(calls) == 1

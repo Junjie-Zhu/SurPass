@@ -76,7 +76,7 @@ def test_npy_cache_prepare_split_reuse_and_train_rotation(tmp_path, monkeypatch)
     for i, sequence in enumerate(['ACDEFG', 'GHIKLM', 'NPQRST', 'VWYACD', 'EFGHIK', 'LMNPQR', 'STVWYA', 'CDEFGH']):
         write_ca(raw / f'{i}.cif', [sequence], np.random.default_rng(i).normal(size=(6, 3)))
     args = ['--input', str(raw), '--output', str(output), '--cache-format', 'npy', '--workers', '1',
-            '--structure-backend', 'legacy']
+            '--structure-backend', 'legacy', '--min-sequence-length', '1']
     prepare(args)
     first_record = json.loads((output / 'manifest.jsonl').read_text().splitlines()[0])
     arrays = load_structure(first_record, output)
@@ -235,7 +235,7 @@ def test_preparation_uses_only_current_download_selection(tmp_path):
     stale.write_bytes(gzip.compress(source.read_bytes()))
     (root / 'selection.json').write_text(json.dumps({'ids': ['1ABC'], 'filters': SELECTION_FILTERS}))
     prepare(['--input', str(root), '--output', str(tmp_path / 'prepared'), '--workers', '1',
-             '--structure-backend', 'legacy'])
+             '--structure-backend', 'legacy', '--min-sequence-length', '1'])
     rows = [json.loads(line) for line in (tmp_path / 'prepared' / 'manifest.jsonl').read_text().splitlines()]
     assert rows and {row['source'] for row in rows} == {'ab/1abc.cif.gz'}
     assert stale.exists()  # Refresh/preparation never deletes previous downloads.

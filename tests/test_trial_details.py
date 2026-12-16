@@ -108,7 +108,8 @@ def test_single_sequence_e1_ignores_msa_and_caches_recipe(tmp_path, monkeypatch)
         return encode
     monkeypatch.setattr(prep, 'load_e1', load)
     args = ['--fasta', str(fasta), '--output', str(tmp_path / 'single'), '--msa-mode', 'single',
-            '--msa-dir', str(tmp_path / 'nonexistent'), '--window', '5', '--overlap', '2', '--max-tokens', '16']
+            '--msa-dir', str(tmp_path / 'nonexistent'), '--window', '5', '--overlap', '2', '--max-tokens', '16',
+            '--min-sequence-length', '1']
     prep.main(args)
     assert calls and all(context == [] for _, context in calls)
     info = json.loads((tmp_path / 'single' / (sequence_key('ACDEFGHI') + '.json')).read_text())

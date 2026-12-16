@@ -27,7 +27,7 @@ def sequence_key(sequence: str) -> str:
     return hashlib.sha256(sequence.encode()).hexdigest()
 
 
-def read_fasta(path: str | Path) -> dict[str, list[str]]:
+def read_fasta(path: str | Path, skip_invalid=False, rejected=None) -> dict[str, list[str]]:
     """One record = one system. Separate chains with ':'; repeated chains stay repeated."""
     records, name, chunks = {}, None, []
 
@@ -35,7 +35,13 @@ def read_fasta(path: str | Path) -> dict[str, list[str]]:
         if name is not None:
             if name in records:
                 raise ValueError(f"Duplicate FASTA identifier: {name}")
-            records[name] = [clean_sequence(s) for s in "".join(chunks).split(":")]
+            try:
+                records[name] = [clean_sequence(s) for s in "".join(chunks).split(":")]
+            except ValueError as error:
+                if not skip_invalid:
+                    raise
+                if rejected is not None:
+                    rejected.append({'id': name, 'reason': 'invalid_or_empty_sequence', 'error': str(error)})
 
     for line in Path(path).read_text().splitlines():
         line = line.strip()
@@ -52,7 +58,7 @@ def read_fasta(path: str | Path) -> dict[str, list[str]]:
         else:
             chunks.append(line)
     finish()
-    if not records:
+    if not records and not skip_invalid:
         raise ValueError(f"No FASTA records in {path}")
     return records
 

@@ -23,7 +23,12 @@ def _text(path):
 
 def _cif_tokens(text):
     """CIF 1.1 tokens, retaining whether a value was quoted (reserved words may be values)."""
-    lines = iter(text.splitlines())
+    yield from _cif_tokens_lines(text.splitlines())
+
+
+def _cif_tokens_lines(lines):
+    """Streaming variant for bounded preprocessing metadata checks."""
+    lines = iter(lines)
     for line in lines:
         if line.startswith(";"):
             value = [line[1:]]

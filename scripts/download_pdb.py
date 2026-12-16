@@ -1,6 +1,7 @@
 """Freeze a protein-containing PDB entry list and resume validated mmCIF downloads.
 
-Default: 1000 protein-containing X-ray/EM entries with resolution <5 Å, no chain-count filter.
+Default: 1000 protein-containing X-ray/EM entries with resolution <5 Å,
+at most 10000 residues/100000 atoms per deposited model and candidate assembly.
 Use --limit 0 for all matches,
 --ids for a fixed entry list, or an existing mirror with the preparation script.
 Optional --prepare-output runs AtomWorks preprocessing after downloads complete.
@@ -25,13 +26,21 @@ import uuid
 
 from tqdm.auto import tqdm
 
+from src.data.quality import DEFAULT_MAX_ENTRY_RESIDUES, DEFAULT_MAX_ENTRY_ATOMS
+
 SEARCH_URL = 'https://search.rcsb.org/rcsbsearch/v2/query'
 DOWNLOAD_URL = 'https://files.rcsb.org/download/{identifier}.cif.gz'
 SELECTION_FILTERS = {
     'experiment_methods': ['X-RAY DIFFRACTION', 'ELECTRON MICROSCOPY'],
     'resolution_angstrom': {'operator': 'less', 'value': 5.0},
     'protein_filter': 'polymer_entity_count_protein > 0',
+    'max_entry_residues': DEFAULT_MAX_ENTRY_RESIDUES,
+    'max_entry_atoms': DEFAULT_MAX_ENTRY_ATOMS,
 }
+
+
+def selection_filters(max_entry_residues=DEFAULT_MAX_ENTRY_RESIDUES, max_entry_atoms=DEFAULT_MAX_ENTRY_ATOMS):
+    return {**SELECTION_FILTERS, 'max_entry_residues': max_entry_residues, 'max_entry_atoms': max_entry_atoms}
 
 
 def normalize_id(value):
@@ -70,7 +79,7 @@ class Downloader:
         raise RuntimeError('Unreachable request retry state')
 
 
-def selection_query():
+def selection_query(max_entry_residues=DEFAULT_MAX_ENTRY_RESIDUES, max_entry_atoms=DEFAULT_MAX_ENTRY_ATOMS):
     """IDPFold2-style experiment/resolution selection, with a strict <5 Å cutoff."""
     def term(attribute, operator, value):
         return {'type': 'terminal', 'service': 'text', 'parameters': {
@@ -81,6 +90,10 @@ def selection_query():
         term('rcsb_entry_info.resolution_combined', 'less', 5.0),
         term('rcsb_entry_info.resolution_combined', 'greater', 0.0),
         term('rcsb_entry_info.structure_determination_methodology', 'exact_match', 'experimental'),
+        term('rcsb_entry_info.deposited_polymer_monomer_count', 'less_or_equal', max_entry_residues),
+        term('rcsb_entry_info.deposited_atom_count', 'less_or_equal', max_entry_atoms),
+        term('rcsb_assembly_info.polymer_monomer_count', 'less_or_equal', max_entry_residues),
+        term('rcsb_assembly_info.atom_count', 'less_or_equal', max_entry_atoms),
     ]}
 
 
@@ -105,8 +118,9 @@ def _search_query_ids(client, query, limit):
     return list(dict.fromkeys(identifiers))
 
 
-def search_ids(client, limit=1000, requested=None):
-    query = selection_query()
+def search_ids(client, limit=1000, requested=None, max_entry_residues=DEFAULT_MAX_ENTRY_RESIDUES,
+               max_entry_atoms=DEFAULT_MAX_ENTRY_ATOMS):
+    query = selection_query(max_entry_residues, max_entry_atoms)
     if requested is None:
         return _search_query_ids(client, query, limit)
     # Explicit lists obey exactly the same filters; preserve their original order.
@@ -186,9 +200,16 @@ def main(argv=None):
     parser.add_argument('--prepare-output', type=Path)
     parser.add_argument('--prepare-workers', type=int, default=8)
     parser.add_argument('--cache-format', choices=['npy', 'npz'], default='npy')
+    parser.add_argument('--max-entry-residues', type=int, default=DEFAULT_MAX_ENTRY_RESIDUES,
+                        help='Maximum total polymer residues per deposited model/candidate assembly (default: 10000)')
+    parser.add_argument('--max-entry-atoms', type=int, default=DEFAULT_MAX_ENTRY_ATOMS,
+                        help='Maximum atoms per deposited model/candidate assembly (default: 100000)')
     args = parser.parse_args(argv)
     if min(args.workers, args.requests_per_second, args.timeout, args.prepare_workers) <= 0 or min(args.limit, args.retries) < 0:
         parser.error('Invalid worker/rate/timeout/limit/retry setting')
+    if min(args.max_entry_residues, args.max_entry_atoms) < 1:
+        parser.error('Entry residue/atom caps must be positive')
+    filters = selection_filters(args.max_entry_residues, args.max_entry_atoms)
     args.output.mkdir(parents=True, exist_ok=True)
     snapshot = args.output / 'selection.json'
     client = Downloader(args.retries, args.timeout, args.requests_per_second)
@@ -199,17 +220,17 @@ def main(argv=None):
     if snapshot.exists() and not args.refresh_selection:
         selection = json.loads(snapshot.read_text())
         if (selection['limit'] != args.limit or selection['input_ids'] != requested
-                or selection.get('filters') != SELECTION_FILTERS):
-            raise ValueError('Selection options or experiment/resolution filters changed; choose another output directory or --refresh-selection')
+                or selection.get('filters') != filters):
+            raise ValueError('Selection options or experiment/resolution/size filters changed; choose another output directory or --refresh-selection')
         identifiers = selection['ids']
     else:
-        identifiers = search_ids(client, args.limit, requested)
+        identifiers = search_ids(client, args.limit, requested, args.max_entry_residues, args.max_entry_atoms)
         if not identifiers:
             raise ValueError('No protein-containing X-ray/EM entries with resolution <5 Å selected')
         selection = dict(ids=identifiers, input_ids=requested, limit=args.limit,
                          selected_at=datetime.now(timezone.utc).isoformat(),
                          protein_filter='polymer_entity_count_protein > 0', chain_count_filter=None,
-                         filters=SELECTION_FILTERS)
+                         filters=filters)
         snapshot.write_text(json.dumps(selection, indent=2) + '\n')
         (args.output / 'selected_ids.txt').write_text('\n'.join(identifiers) + '\n')
     log = args.output / 'downloads.jsonl'
@@ -236,7 +257,8 @@ def main(argv=None):
     if args.prepare_output:
         from scripts.prepare_dataset import main as prepare
         prepare(['--input', str(args.output), '--output', str(args.prepare_output), '--workers', str(args.prepare_workers),
-                 '--cache-format', args.cache_format])
+                 '--cache-format', args.cache_format, '--max-entry-residues', str(args.max_entry_residues),
+                 '--max-entry-atoms', str(args.max_entry_atoms)])
     print(f'{len(identifiers)} PDB entries available under {args.output}')
 
 

@@ -15,6 +15,11 @@ GENERATIVE="${GENERATIVE:-beckmann}"
 MSA_MODE="${MSA_MODE:-provided}"
 EMBEDDING_DIR="${EMBEDDING_DIR:-${DATA_ROOT}/embeddings_e1_${MSA_MODE}}"
 BATCH_SIZE="${BATCH_SIZE:-2}"
+MAX_ENTRY_RESIDUES="${MAX_ENTRY_RESIDUES:-10000}"
+MAX_ENTRY_ATOMS="${MAX_ENTRY_ATOMS:-100000}"
+MAX_FILE_MB="${MAX_FILE_MB:-64}"
+MIN_SEQUENCE_LENGTH="${MIN_SEQUENCE_LENGTH:-20}"
+MAX_SEQUENCE_LENGTH="${MAX_SEQUENCE_LENGTH:-2048}"
 
 run_stage() {
   case "$1" in
@@ -22,14 +27,17 @@ run_stage() {
       if [[ -n "${PDB_RAW_DIR:-}" ]]; then
         echo "Using existing structure mirror: ${RAW_DIR}"
       else
-        args=(--output "$RAW_DIR" --limit "$PDB_LIMIT" --workers 4)
+        args=(--output "$RAW_DIR" --limit "$PDB_LIMIT" --workers 4 \
+              --max-entry-residues "$MAX_ENTRY_RESIDUES" --max-entry-atoms "$MAX_ENTRY_ATOMS")
         if [[ -n "${PDB_IDS:-}" ]]; then args+=(--ids "$PDB_IDS"); fi
         "$PYTHON" -m scripts.download_pdb "${args[@]}"
       fi
       ;;
     prepare)
       "$PYTHON" -m scripts.prepare_dataset --input "$RAW_DIR" --output "${DATA_ROOT}/prepared" \
-        --workers "$WORKERS" --assembly first --cache-format npy
+        --workers "$WORKERS" --assembly first --cache-format npy \
+        --max-entry-residues "$MAX_ENTRY_RESIDUES" --max-entry-atoms "$MAX_ENTRY_ATOMS" --max-file-mb "$MAX_FILE_MB" \
+        --min-sequence-length "$MIN_SEQUENCE_LENGTH" --max-sequence-length "$MAX_SEQUENCE_LENGTH"
       ;;
     split)
       args=(--manifest "${DATA_ROOT}/prepared/manifest.jsonl" --val-fraction 0.02 --min-val 5)
@@ -38,6 +46,8 @@ run_stage() {
       ;;
     embed)
       args=(--fasta "${DATA_ROOT}/prepared/sequences.fasta" --output "$EMBEDDING_DIR" \
+            --backend e1 --manifest "${DATA_ROOT}/prepared/manifest.jsonl" \
+            --min-sequence-length "$MIN_SEQUENCE_LENGTH" --max-sequence-length "$MAX_SEQUENCE_LENGTH" \
             --device "${EMBED_DEVICE:-cuda}" --msa-mode "$MSA_MODE" \
             --shard "${EMBED_SHARD:-0}" --num-shards "${EMBED_SHARDS:-1}")
       if [[ "$MSA_MODE" != single && -n "${MSA_DIR:-}" ]]; then

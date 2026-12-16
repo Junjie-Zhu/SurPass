@@ -27,10 +27,15 @@ def test_prepare_train_resume_and_fasta_inference(tmp_path, method):
     raw.mkdir()
     for i, sequences in enumerate([["ACDE", "FGHI"], ["KLMNP"], ["QRSTVW"], ["WYACD"]]):
         write_ca(raw / f"{i}.cif", sequences, np.random.default_rng(i).normal(size=(sum(map(len, sequences)), 3)) * 10)
-    prepare(["--input", str(raw), "--output", str(tmp_path / "data"), "--workers", "1", "--structure-backend", "legacy"])
+    prepare(["--input", str(raw), "--output", str(tmp_path / "data"), "--workers", "1", "--structure-backend", "legacy", "--min-sequence-length", "1"])
     split(["--manifest", str(tmp_path / "data" / "manifest.jsonl"), "--val-fraction", "0.25"])
     config = tiny_config(tmp_path, method)
     train(config)
+    summary = json.loads((tmp_path / 'run' / 'dataset_summary.json').read_text())
+    assert summary['train']['records'] == 3 and summary['validation']['records'] == 1
+    assert not summary['embedding']['enabled']
+    assert summary['batching']['nominal_global_batch_size'] == 2
+    assert summary['batching']['optimizer_steps_per_epoch'] == 2
     first = torch.load(tmp_path / "run" / "last.pt", weights_only=False)
     assert first["epoch"] == 0 and first["global_step"] == 2
     config.resume = str(tmp_path / "run" / "last.pt")

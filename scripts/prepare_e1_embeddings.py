@@ -12,6 +12,8 @@ from tqdm.auto import tqdm
 
 from src.data.msa import file_digest, msa_path, read_a3m
 from src.data.sequence import clean_sequence, read_fasta, sequence_key
+from src.data.quality import DEFAULT_MIN_SEQUENCE_LENGTH, DEFAULT_MAX_SEQUENCE_LENGTH, filter_structure
+from src.data.cache import load_structure
 
 E1_REVISION = '52d959fb87a609d15cf223a485127b29ed5c382a'
 
@@ -85,13 +87,16 @@ def encode_with_context(sequence, homologs, encode, window=4096, overlap=256,
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fasta', type=Path, required=True)
+    parser.add_argument('--manifest', type=Path, help='Validate prepared structure targets and embed only their sequences')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--model', default='Profluent-Bio/E1-600m')
     parser.add_argument('--revision', default=E1_REVISION)
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--msa-dir', type=Path)
     parser.add_argument('--msa-mode', choices=['provided', 'auto', 'single'], default='provided')
-    parser.add_argument('--window', type=int, default=4096)
+    parser.add_argument('--window', type=int, default=2048)
+    parser.add_argument('--min-sequence-length', type=int, default=DEFAULT_MIN_SEQUENCE_LENGTH)
+    parser.add_argument('--max-sequence-length', type=int, default=DEFAULT_MAX_SEQUENCE_LENGTH)
     parser.add_argument('--overlap', type=int, default=256)
     parser.add_argument('--max-homologs', type=int, default=32)
     parser.add_argument('--max-tokens', type=int, default=16384)
@@ -101,6 +106,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0 <= args.shard < args.num_shards:
         parser.error('Invalid shard settings')
+    if not 1 <= args.min_sequence_length <= args.max_sequence_length:
+        parser.error('Require 1 <= min-sequence-length <= max-sequence-length')
     if not 0 <= args.overlap < args.window or args.window > 8190 or not args.window + 2 <= args.max_tokens <= 65536:
         parser.error('Require overlap < window <=8190 and window+2 <= max-tokens <=65536')
     if not 0 <= args.max_homologs <= 511:
@@ -111,7 +118,7 @@ def main(argv=None):
         parser.error('provided mode requires --max-homologs >=1')
     args.output.mkdir(parents=True, exist_ok=True)
     recipe = {k: getattr(args, k) for k in ('model', 'revision', 'msa_mode', 'window', 'overlap',
-                                           'max_homologs', 'max_tokens', 'seed')}
+                                           'max_homologs', 'max_tokens', 'seed', 'min_sequence_length', 'max_sequence_length')}
     recipe.update(backend='e1', dtype='float16', layer='final', format='surpass_e1_v1')
     recipe_digest = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     with (args.output / 'embedding_config.json').open('a+') as handle:
@@ -123,7 +130,40 @@ def main(argv=None):
         if not existing:
             json.dump(recipe, handle, indent=2)
             handle.flush()
-    sequences = {sequence_key(s): s for chains in read_fasta(args.fasta).values() for s in chains}
+    allowed = None
+    if args.manifest:
+        allowed = set()
+        for line in args.manifest.read_text().splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            arrays = load_structure(row, args.manifest.parent)
+            filtered, dropped = filter_structure(arrays, args.min_sequence_length, args.max_sequence_length,
+                                                 max(1, len(arrays['coords']), sum(map(len, arrays['sequences']))))
+            if filtered is None or dropped or len(filtered['coords']) != len(arrays['coords']):
+                raise ValueError(f'{row["id"]}: invalid/empty structure target; rerun preparation before embedding')
+            allowed.update(sequence_key(s) for s in filtered['sequences'].tolist())
+        if not allowed:
+            raise ValueError('Prepared manifest has no usable structure sequences; rerun preparation')
+    rejected, sequences = [], {}
+    for name, chains in read_fasta(args.fasta, skip_invalid=True, rejected=rejected).items():
+        for chain, sequence in enumerate(chains):
+            key = sequence_key(sequence)
+            reason = ('sequence_length_out_of_range' if not args.min_sequence_length <= len(sequence) <= args.max_sequence_length
+                      else 'unknown_only_sequence' if set(sequence) == {'X'}
+                      else 'not_in_structure_manifest' if allowed is not None and key not in allowed else None)
+            if reason:
+                rejected.append({'id': name, 'chain': chain, 'sequence_length': len(sequence), 'reason': reason})
+            else:
+                sequences[key] = sequence
+    report = args.output / f'rejected_sequences_shard_{args.shard:04d}.jsonl'
+    report.write_text(''.join(json.dumps(row) + '\n' for row in rejected))
+    if allowed is not None and allowed - sequences.keys():
+        raise ValueError('FASTA is missing required structure sequences; regenerate it by preparation/splitting')
+    if not sequences:
+        raise SystemExit(f'No usable E1 sequences after filtering; see {report}')
+    print(f'E1 sequence selection: {len(sequences)} unique retained; {len(rejected)} rejected; '
+          f'length {args.min_sequence_length}–{args.max_sequence_length} inclusive')
     jobs = []
     for key, sequence in sorted(sequences.items())[args.shard::args.num_shards]:
         path = msa_path(args.msa_dir, key, args.msa_mode)
