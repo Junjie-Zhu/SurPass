@@ -3,7 +3,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="surpass-generative",
-    version="0.3.0",
+    version="0.4.0",
     description="Sequence-conditioned C-alpha flow matching and Beckmann maps.",
     author="junjie zhu",
     author_email="shiroyuki@sjtu.edu.cn",
@@ -14,6 +14,7 @@ setup(
         "omegaconf>=2.3",
         "torch>=2.5",
         "tqdm>=4.66",
+        "wandb>=0.19,<1",
     ],
     extras_require={
         "structure": ["atomworks==3.1.2"],

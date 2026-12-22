@@ -1,5 +1,8 @@
 generative: beckmann
 
+coordinate_units: angstrom
+timestamp_output: true
+
 seed: 42
 device: auto
 output_dir: ./outputs/${generative.name}
@@ -7,35 +10,36 @@ resume: null
 
 data:
   dataset: structure  # Direct cache reader; use mixed only for later annotation experiments.
-  train_manifest: ./data/proteins/train.jsonl
-  val_manifest: ./data/proteins/val.jsonl
-  embedding_dir: ./data/embeddings_e1
+  train_manifest: /groups/sbinlab/clschf/datasets/PDB/prepared/train.jsonl
+  val_manifest: /groups/sbinlab/clschf/datasets/PDB/prepared/val.jsonl
+  embedding_dir: /groups/sbinlab/clschf/datasets/PDB/embedding
   embedding_backend: e1
   ddi_manifest: null  # Deliberately unset: labeled AFDB/DDI structures or sequences.
   sequence_manifest: null  # Deliberately unset: experimental sequence annotations.
   sequence_max_length: 2048  # Full-chain PPI labels cannot be silently cropped.
   check_sequence_overlap: true
-  source_weights: {}  # Optional relative masses per source_kind; {} = uniform records.
+  sampling: auto  # Cluster-first for split manifests; legacy unannotated manifests use uniform records.
+  source_weights: {}  # Optional masses per source_kind; uses replacement when set.
   crop_size: 256
   spatial_probability: 0.5
   center_jitter: 0.5
   num_workers: 6
 
 model:
-  token_dim: 768
+  token_dim: 640
   num_layers: 10
   encoder_layers: 4
-  num_heads: 12
+  num_heads: 10
   condition_dim: 512
   time_dim: 256
   index_dim: 128
   plm_dim: 1280  # Frozen E1; either single-sequence or unpaired MSA-conditioned cache.
-  coordinate_scale_angstrom: 16.0  # Cartesian input Å/16; head output *16 Å (=1.6 nm).
+  coordinate_scale_angstrom: 16.0  # Cartesian input Å/16; head output *16 Å.
   expansion: 2
   num_registers: 10
   relative_position: 32
   distance_bins: 32
-  distance_max: 3.0  # nm; smooth distance bases are compatible with Beckmann JVP.
+  distance_max_angstrom: 30.0  # Å; smooth distance bases are compatible with Beckmann JVP.
   pair_update_every: 4  # Refresh low-rank decoder attention bias at blocks 4 and 8.
   pair_rank: 32
   chain_gated: false  # Ordinary gated self-attention over all residues, any chain count.
@@ -45,19 +49,20 @@ model:
 losses:
   rigid_alignment: true
   smooth_lddt_weight: 1.0
-  lddt_cutoff_nm: 1.5
-  lddt_temperature_nm: 0.1
+  coordinate_mse_weight: 0.01  # Å^-2; preserves the previous MSE/lDDT balance.
+  lddt_cutoff_angstrom: 15.0
+  lddt_temperature_angstrom: 1.0
   bm_transport_weight: 1.0
   bm_endpoint_weight: 1.0
   bm_normalize_transport: false  # Algorithm 2: stopped 1/(per-example MSE + epsilon).
-  bm_transport_epsilon: 0.01  # In nm² with our 3N-normalized residual; not image-latent units.
+  bm_transport_epsilon_angstrom2: 1.0  # Å², for the 3N-normalized residual.
   bm_balance_gradients: false  # Algorithm 2: scale up the smaller final-layer gradient norm.
 
 auxiliary: {}  # No contact/PPI/IDR/interface/confidence training in this trial.
 
 train:
   epochs: 250
-  batch_size: 8  # per device
+  batch_size: 8  # Conservative start at crop=256; profile the maximum on the target GPU.
   accumulate_grad_batches: 1
   precision: float32  # CUDA FM only; Beckmann and CPU use float32.
   gradient_clip: 1.0
@@ -73,3 +78,12 @@ optimizer:
   warmup_steps: 4000
   decay_every: 80000
   decay_factor: 0.98
+
+wandb:
+  enabled: true
+  project: SurPass
+  entity: null
+  name: null  # Defaults to the timestamped output directory name.
+  mode: online  # offline caches locally; disabled skips W&B.
+  tags: [pdb, dense-98m]
+  log_every_steps: 10

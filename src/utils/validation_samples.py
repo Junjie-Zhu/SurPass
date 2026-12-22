@@ -70,12 +70,12 @@ def save_validation_samples(model, method, dataset, output, epoch, device, count
             truth, mask = batch['coords'], batch['mask']
             aligned = rigid_align(predicted, truth, mask)
             prefix = f'{i + 1:02d}'
-            write_selected_ca(folder / f'{prefix}_gt.cif', sample, truth[0] * 10)
-            write_selected_ca(folder / f'{prefix}_pred.cif', sample, aligned[0] * 10)
+            write_selected_ca(folder / f'{prefix}_gt.cif', sample, truth[0])
+            write_selected_ca(folder / f'{prefix}_pred.cif', sample, aligned[0])
             rmsd = (((aligned - truth).square().sum(-1) * mask).sum() / mask.sum()).sqrt()
             rows.append({'id': sample['id'], 'validation_index': i, 'seed': seed + 200000 + i,
                          'gt': f'{prefix}_gt.cif', 'prediction': f'{prefix}_pred.cif',
-                         'aligned_ca_rmsd_angstrom': float(rmsd * 10),
+                         'aligned_ca_rmsd_angstrom': float(rmsd),
                          'smooth_lddt_loss': float(StructureLoss().smooth_lddt(predicted, truth, mask).mean()),
                          'chain_index': sample['chain_index'].tolist(),
                          'residue_index': sample['residue_index'].tolist(),

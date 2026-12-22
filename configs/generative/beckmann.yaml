@@ -1,5 +1,5 @@
 name: beckmann
-noise_scale: 1.0
+noise_scale_angstrom: 10.0
 remove_transport_rigid_motion: false  # Opt-in: subtract whole-complex translation/rotation from the output JVP.
 anchor_min: 0.8  # Training anchors U[anchor_min, 1]. Set 1 for the clean-boundary BTM.
 read_anchor: 0.9

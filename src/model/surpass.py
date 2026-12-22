@@ -16,15 +16,15 @@ from src.model.attention import validate_backend
 
 
 class AttentionBias(nn.Module):
-    def __init__(self, heads, relative_position=32, distance_bins=32, distance_max=3.0):
+    def __init__(self, heads, relative_position=32, distance_bins=32, distance_max_angstrom=30.0):
         super().__init__()
-        if relative_position < 1 or distance_bins < 2 or distance_max <= 0:
+        if relative_position < 1 or distance_bins < 2 or distance_max_angstrom <= 0:
             raise ValueError('Invalid attention bias dimensions')
         self.relative_position = relative_position
         self.relative = nn.Embedding(2 * relative_position + 2, heads)
         self.distance = nn.Linear(distance_bins, heads, bias=False)
-        self.register_buffer('centers', torch.linspace(0, distance_max, distance_bins))
-        self.width = distance_max / (distance_bins - 1)
+        self.register_buffer('centers', torch.linspace(0, distance_max_angstrom, distance_bins))
+        self.width = distance_max_angstrom / (distance_bins - 1)
 
     def forward(self, features, noisy_coords=None):
         chain, index = features['chain_index'], features['residue_index']
@@ -34,7 +34,7 @@ class AttentionBias(nn.Module):
         bias = self.relative(relative)
         if noisy_coords is not None:
             squared = (noisy_coords[:, :, None] - noisy_coords[:, None, :]).square().sum(-1)
-            distance = (squared + 1e-8).sqrt()
+            distance = (squared + 1e-6).sqrt()
             radial = torch.exp(-.5 * ((distance[..., None] - self.centers) / self.width).square())
             bias = bias + self.distance(radial)
         return bias.permute(0, 3, 1, 2)
@@ -55,9 +55,9 @@ class PairBiasUpdate(nn.Module):
 
 
 class SurPass(nn.Module):
-    def __init__(self, token_dim=768, num_layers=10, num_heads=12, condition_dim=512,
+    def __init__(self, token_dim=640, num_layers=10, num_heads=10, condition_dim=512,
                  time_dim=256, index_dim=128, plm_dim=1280, expansion=2,
-                 num_registers=10, relative_position=32, distance_bins=32, distance_max=3.0,
+                 num_registers=10, relative_position=32, distance_bins=32, distance_max_angstrom=30.0,
                  encoder_layers=4, pair_update_every=4, pair_rank=32, chain_gated=False, attention_backend='auto',
                  coordinate_scale_angstrom=16.0):
         super().__init__()
@@ -94,7 +94,7 @@ class SurPass(nn.Module):
         self.condition_transition = nn.Sequential(SwiGLU(condition_dim), SwiGLU(condition_dim))
 
         ## pair representation encoding
-        self.bias = AttentionBias(num_heads, relative_position, distance_bins, distance_max)
+        self.bias = AttentionBias(num_heads, relative_position, distance_bins, distance_max_angstrom)
 
         ## register empty tokens
         self.registers = nn.Parameter(torch.randn(num_registers, token_dim) / 20) if num_registers else None
@@ -143,8 +143,8 @@ class SurPass(nn.Module):
         # prepare featurized inputs
         mask = features['mask']
         noisy_coords = noisy_coords * mask[..., None]
-        # Public coordinates/velocities stay in nm; learned Cartesian channels use Å/16.
-        coordinate_tokens = self.coordinate_input(noisy_coords / (self.coordinate_scale_angstrom / 10.0))
+        # Public coordinates/velocities use Å; learned Cartesian channels use Å/16.
+        coordinate_tokens = self.coordinate_input(noisy_coords / self.coordinate_scale_angstrom)
         tokens = self.fusion(torch.cat([encoded, coordinate_tokens], -1)) * mask[..., None]  # single
         condition = self.condition_transition(self.time(sinusoidal_embedding(time * 1000, self.time_dim))[:, None])  # condition
         bias = self.bias(features, noisy_coords)  # pair
@@ -169,7 +169,7 @@ class SurPass(nn.Module):
             if i and i % self.pair_update_every == 0:
                 current_bias = bias + self.pair_updates[i // self.pair_update_every - 1](tokens)
             tokens = block(tokens, condition, current_bias, mask, cross)
-        prediction = self.output(self.output_norm(tokens[:, registers:])) * (self.coordinate_scale_angstrom / 10.0)
+        prediction = self.output(self.output_norm(tokens[:, registers:])) * self.coordinate_scale_angstrom
         prediction = prediction * features['mask'][..., None]
         mean = prediction.sum(1, keepdim=True) / features['mask'].sum(1, keepdim=True).clamp_min(1)[..., None]
         return (prediction - mean) * features['mask'][..., None]

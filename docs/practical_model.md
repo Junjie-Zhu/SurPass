@@ -25,7 +25,7 @@ The inspected SimpleFold2 commit was
 | --- | --- |
 | Atom resolution | Keep Cα output from the existing framework; an all-atom hierarchy would be a separate scope expansion |
 | Sequence/structure separation | A time- and coordinate-independent sequence encoder supplies the coordinate decoder and annotation heads |
-| Backbone size | Width 768, 4 encoder blocks, 10 decoder blocks, 12 heads; configurable, not claimed optimal |
+| Backbone size | Width 640, 4 encoder blocks, 10 decoder blocks, 10 heads (98.2M parameters); configurable, not claimed optimal |
 | Pair processing | Smooth relative-position/distance biases and rank-32 refreshes every 4 decoder blocks; no triangle stack |
 | E1 features | Frozen E1-600m, 1280-dimensional final layer, local unpaired MSA context; no ESMC or per-layer fusion |
 | Long sequences | Overlapping PLM windows; existing sequential/spatial structure crops; full-chain sequence labels are never silently reused for arbitrary crops |
@@ -34,7 +34,7 @@ The inspected SimpleFold2 commit was
 | Negative complexes | Explicit sequence/PPI evidence by default; their predicted geometry is not treated as an experimental unbound ensemble |
 | Quality target | Cα lDDT on detached current-model denoising candidates; separate from PPI/IDR scores |
 | Runtime | PyTorch only; selectable auto/Flex/SDPA/explicit kernels, exact explicit BM loss, float32 BM and optional CUDA bfloat16 FM |
-| Previous weights | New `surpass_ca_v2` format; retrain because architecture/state changed |
+| Previous weights | Current `surpass_ca_v3` angstrom format; retrain because architecture/state changed |
 
 ## Modules and their interpretation
 
@@ -101,7 +101,7 @@ The objective is
 Each term has an independent supervision mask and configurable coefficient.
 The first term includes only trusted positive-weight structures; a sequence-only
 batch never evaluates a coordinate loss. Contact labels use observed inter-chain
-Cα pairs at 0.8 nm, balancing present/absent contacts per example. This threshold
+Cα pairs at 8 Å, balancing present/absent contacts per example. This threshold
 is an initial geometric convention, not a definition of every weak interaction.
 PPI labels have independent reliability weights. Monomers do not imply PPI
 negatives. An unlabeled pair is unknown rather than non-interacting.
@@ -200,7 +200,10 @@ The attention-only wrapper is compiled lazily with an isolated dynamic-shape cac
 so it does not share E1's compiled function cache. Newer PyTorch versions are
 explicitly routed to the Triton Flex backend: captured trainable-bias backward is
 not supported by the FA4 Flex backend described in the current PyTorch docs.
-Compile/runtime failures are not swallowed; SDPA and explicit remain selectable.
+Under `auto`, a Flex kernel resource-limit failure produces a warning and SDPA
+fallback, remembered for the device/dtype/head layout and grad mode. Other
+compile/runtime failures and CUDA allocator OOMs propagate. Explicit `flex`
+remains strict; SDPA and explicit attention remain selectable directly.
 
 An exact-attention context surrounds the complete BM generative loss, so the
 stopped JVP and its matching trainable forward use identical arithmetic. Direct

@@ -17,19 +17,19 @@ from src.losses.geometry import split_rigid_motion
 
 
 class BeckmannMap:
-    def __init__(self, noise_scale=1.0, anchor_min=0.8, read_anchor=0.9,
+    def __init__(self, noise_scale_angstrom=10.0, anchor_min=0.8, read_anchor=0.9,
                  time_mean=-1.2, time_std=1.0, late_time_min=0.3,
                  late_time_probability=0.5, boundary_diagonal_probability=0.5,
                  remove_transport_rigid_motion=False, loss_config=None):
         if not 0 <= anchor_min <= read_anchor <= 1:
             raise ValueError("Require 0 <= anchor_min <= read_anchor <= 1")
-        if noise_scale <= 0 or time_std <= 0:
+        if noise_scale_angstrom <= 0 or time_std <= 0:
             raise ValueError("Invalid Beckmann parameters")
         if not 0 <= late_time_min <= anchor_min:
             raise ValueError('Require 0 <= late_time_min <= anchor_min')
         if not 0 <= late_time_probability <= 1 or not 0 <= boundary_diagonal_probability <= 1:
             raise ValueError('Time mixture probabilities must lie in [0,1]')
-        self.noise_scale, self.anchor_min, self.read_anchor = noise_scale, anchor_min, read_anchor
+        self.noise_scale_angstrom, self.anchor_min, self.read_anchor = noise_scale_angstrom, anchor_min, read_anchor
         self.time_mean, self.time_std = time_mean, time_std
         self.late_time_min, self.late_time_probability = late_time_min, late_time_probability
         self.boundary_diagonal_probability = boundary_diagonal_probability
@@ -56,7 +56,7 @@ class BeckmannMap:
 
     def _loss(self, model, batch):
         clean, mask = batch["coords"], batch["mask"]
-        noise = gaussian_like(clean, mask, self.noise_scale)
+        noise = gaussian_like(clean, mask, self.noise_scale_angstrom)
         time, anchor, endpoint_time = self.sample_times(len(clean), clean.device)
         xt = (1 - time[:, None, None]) * noise + time[:, None, None] * clean
         endpoint_input = (1 - endpoint_time[:, None, None]) * noise + endpoint_time[:, None, None] * clean
@@ -95,7 +95,7 @@ class BeckmannMap:
         loss, terms = self.structure_loss.beckmann(
             transport_prediction, target, endpoint_prediction, clean, mask, batch.get('structure_weight'),
             head_features=head_features[0] if head_features else None,
-            output_scale=core.coordinate_scale_angstrom / 10.0 if head_features else 1.,
+            output_scale=core.coordinate_scale_angstrom if head_features else 1.,
             synchronize_balance=core.training and torch.is_grad_enabled())
         return loss, {**terms, **projection_terms}
 
@@ -105,6 +105,6 @@ class BeckmannMap:
             raise ValueError("A Beckmann map uses exactly one network evaluation; set inference steps=1")
         mask = features["mask"]
         prototype = torch.zeros((*mask.shape, 3), device=mask.device)
-        noise = gaussian_like(prototype, mask, self.noise_scale, generator)
+        noise = gaussian_like(prototype, mask, self.noise_scale_angstrom, generator)
         anchor = torch.full((len(mask),), self.read_anchor, device=mask.device)
         return center(model(features, noise, anchor), mask)

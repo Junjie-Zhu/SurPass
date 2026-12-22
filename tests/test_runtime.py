@@ -15,7 +15,7 @@ from src.utils.structure_io import write_ca
 def tiny_config(root, method):
     return load_config("train", [f"generative={method}", "device=cpu", f"output_dir={root}/run",
         f"data.train_manifest={root}/data/train.jsonl", f"data.val_manifest={root}/data/val.jsonl",
-        "data.num_workers=0", "data.crop_size=8", "model.plm_dim=0", "model.token_dim=32",
+        "timestamp_output=false", "wandb.enabled=false", "data.num_workers=0", "data.crop_size=8", "model.plm_dim=0", "model.token_dim=32",
         "model.num_heads=4", "model.num_layers=1", "model.condition_dim=16", "model.time_dim=8",
         "model.index_dim=8", "model.distance_bins=8", "model.num_registers=1", "train.epochs=1",
         "train.batch_size=1", "train.accumulate_grad_batches=2", "train.precision=float32", "optimizer.warmup_steps=0"])
@@ -57,7 +57,7 @@ def test_prepare_train_resume_and_fasta_inference(tmp_path, method, remove_rigid
     fasta = tmp_path / "input.fasta"
     fasta.write_text(">mono\nACDE\n>three_chains\nACDE:FGH:IKL\n")
     inference = load_config("inference", [f"checkpoint={tmp_path}/run/last.pt", f"fasta={fasta}",
-        f"output_dir={tmp_path}/samples", "device=cpu", "num_samples=3", "batch_size=2",
+        f"output_dir={tmp_path}/samples", "timestamp_output=false", "device=cpu", "num_samples=3", "batch_size=2",
         f"steps={1 if method == 'beckmann' else 3}", 'write_contact_maps=true', 'attention_backend=sdpa'])
     infer(inference)
     paths = sorted((tmp_path / "samples").rglob("*.cif"))

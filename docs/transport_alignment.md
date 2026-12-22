@@ -200,7 +200,7 @@ output pose motion. It does not make the Cartesian network exactly equivariant.
 
 The JVP and matching prediction must use the same arithmetic/backend, mask and
 scale. Our Å/16 Cartesian channels are differentiated as part of the full map;
-both prediction and tangent return in physical nm.
+both prediction and tangent return in Å; raw residual MSE is reported in Å².
 
 `bm_transport_mse` reports the residual actually used (projected when enabled),
 before optional residual normalization/gradient balancing. The enabled mode also

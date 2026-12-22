@@ -23,7 +23,7 @@ def batch():
     samples = []
     for name, sequences in [("mono", ["ACDEFG"]), ("multi", ["GHIK", "LMN", "PQ"])]:
         sample = inference_features(name, sequences)
-        coords = torch.randn(len(sample["mask"]), 3)
+        coords = torch.randn(len(sample["mask"]), 3) * 10.0
         sample["coords"] = coords - coords.mean(0)
         samples.append(sample)
     return collate_samples(samples)

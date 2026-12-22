@@ -87,7 +87,9 @@ class ChainGatedAttention(GatedAttention):
             selection = selection & valid
             if selected_backend == 'explicit':
                 return explicit_attention(q, k, v, bias, selection, logits)
-            return attention(q, k, v, bias, selection, selected_backend)
+            # Preserve 'auto' so an eligible Flex kernel can fall back to SDPA
+            # when its compiled tile exceeds this device's resources.
+            return attention(q, k, v, bias, selection, self.attention_backend)
 
         gate = self.chain_gate(tokens).sigmoid().transpose(1, 2)[..., None]
         # If no inter-chain keys exist, keep the full intra-chain signal.

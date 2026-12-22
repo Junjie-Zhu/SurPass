@@ -2,13 +2,12 @@
 
 import json
 from contextlib import nullcontext
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from omegaconf import OmegaConf
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader, DistributedSampler, Subset
+from torch.utils.data import DataLoader, Subset
 from tqdm.auto import tqdm
 
 from src.data.collate import collate_samples
@@ -16,14 +15,15 @@ from src.data.mixed import MixedDataset
 from src.data.dataset import StructureDataset
 from src.data.validation import check_disjoint
 from src.data.sequence import embedding_recipe
-from src.data.sampling import SourceSampler
+from src.data.sampling import make_train_sampler
 from src.generative import build_generative
 from src.model.surpass import SurPass
 from src.objective import TrainingObjective
 from src.utils.config import load_config
+from src.utils.experiment_logging import WandbLogger
 from src.utils.dataset_summary import build_dataset_summary, print_dataset_summary
 from src.utils.validation_samples import save_validation_samples
-from src.utils.training import EMA, atomic_save, restore_rng, rng_state, seed_everything, setup_device, to_device
+from src.utils.training import EMA, atomic_save, restore_rng, rng_state, seed_everything, setup_device, to_device, prepare_output_dir
 
 
 def reduce_terms(terms, total_count, world_size, device):
@@ -60,11 +60,13 @@ def make_dataset(config, manifest, augment):
 def _check_resume(config, saved):
     if saved['generative']['name'] == 'beckmann' and 'boundary_diagonal_probability' not in saved['generative']:
         raise ValueError('This BM checkpoint predates Algorithm 2 time sampling; start a fresh run or resume with its original code')
-    # Older v2 checkpoints predate the runtime backend setting; no weights changed.
+    if saved.get('coordinate_units') != 'angstrom':
+        raise ValueError('Resume requires an angstrom v3 checkpoint; start a fresh run for legacy nm recipes')
+    # The runtime backend does not change model weights.
     config = {**config, 'model': {**config['model'], 'attention_backend': config['model'].get('attention_backend', 'auto')}}
     saved = {**saved, 'model': {**saved['model'], 'attention_backend': saved['model'].get('attention_backend', 'auto')}}
     for recipe in (config, saved):
-        recipe['model'].setdefault('coordinate_scale_angstrom', 10.0)
+        recipe['model'].setdefault('coordinate_scale_angstrom', 16.0)
         if recipe['generative']['name'] == 'beckmann':
             # Missing in older recipes means the same raw-transport baseline.
             recipe['generative'] = {**recipe['generative']}
@@ -77,7 +79,7 @@ def _check_resume(config, saved):
             raise ValueError(f"Resume requires unchanged train.{key}")
 
 
-def run(config):
+def _run(config, tracker):
     device, rank, world_size = setup_device(config.device)
     seed_everything(config.seed + rank)
     if config.train.epochs < 1 or config.train.batch_size < 1 or config.train.accumulate_grad_batches < 1:
@@ -91,17 +93,14 @@ def run(config):
     mixed_precision = config.train.precision == "bfloat16" and device.type == "cuda" and not is_beckmann
     if rank == 0 and is_beckmann and config.train.precision != "float32":
         print("Beckmann training uses float32 for the JVP and stopped targets.", flush=True)
-    output = Path(config.output_dir)
-    output.mkdir(parents=True, exist_ok=True)
+    if config.get('coordinate_units') != 'angstrom':
+        raise ValueError('coordinate_units must be angstrom')
+    output = prepare_output_dir(config, rank, world_size)
     plm_recipe = embedding_recipe(config.data.embedding_dir, config.data.get('embedding_backend', 'e1')) if config.model.plm_dim else None
     train_dataset = make_dataset(config, config.data.train_manifest, augment=True)
     supervision = {f'{task}_labels': 0 for task in ('interaction', 'idr', 'interface', 'quality')}
-    train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank,
-                                       shuffle=True, seed=config.seed) if world_size > 1 else None
-    if config.data.get('source_weights') and not hasattr(train_dataset, 'rows'):
-        raise ValueError('Source-balanced sampling requires data.dataset=mixed')
-    if config.data.get('source_weights'):
-        train_sampler = SourceSampler(train_dataset, dict(config.data.source_weights), config.seed, rank, world_size)
+    train_sampler = make_train_sampler(train_dataset, config.data.get('sampling', 'auto'),
+                                       dict(config.data.get('source_weights', {})), config.seed, rank, world_size)
     loader_generator = torch.Generator()
     loader = DataLoader(train_dataset, batch_size=config.train.batch_size, sampler=train_sampler,
                         shuffle=train_sampler is None, num_workers=config.data.num_workers,
@@ -120,7 +119,7 @@ def run(config):
         (output / 'dataset_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
         print_dataset_summary(summary)
     model_options = dict(config.model)
-    model_options.setdefault('coordinate_scale_angstrom', 10.0)  # Legacy recipes used direct nm channels.
+    model_options.setdefault('coordinate_scale_angstrom', 16.0)
     core = SurPass(**model_options).to(device)
     method = build_generative(config.generative, config.get('losses'))
     optimizer = torch.optim.AdamW(core.parameters(), lr=config.optimizer.lr,
@@ -137,11 +136,12 @@ def run(config):
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
     ema = EMA(core, config.train.ema_decay)
     start_epoch, global_step = 0, 0
+    saved_wandb_id = None
     resolved = OmegaConf.to_container(config, resolve=True)
     if config.resume:
         checkpoint = torch.load(config.resume, map_location="cpu", weights_only=False)
-        if checkpoint.get("format") != "surpass_ca_v2":
-            raise ValueError("This checkpoint is not from the generative SurPass framework")
+        if checkpoint.get("format") != "surpass_ca_v3":
+            raise ValueError("Expected an angstrom SurPass v3 checkpoint; legacy nm checkpoints require their original code")
         _check_resume(resolved, checkpoint["config"])
         if checkpoint.get('embedding_recipe') != plm_recipe:
             raise ValueError('Resume requires the original embedding recipe')
@@ -155,12 +155,24 @@ def run(config):
             raise ValueError("Resume requires the original distributed world size")
         restore_rng(states[rank])
         supervision = checkpoint.get('supervision', supervision)
+        saved_wandb_id = checkpoint.get('wandb_run_id')
+        del checkpoint
     objective = TrainingObjective(core, method, config.get('auxiliary'))
     model = DistributedDataParallel(objective, device_ids=[device.index] if device.type == "cuda" else None,
                                     broadcast_buffers=False, find_unused_parameters=True) if world_size > 1 else objective
     validation_objective = TrainingObjective(ema.model, method, config.get('auxiliary'))
     if rank == 0:
+        logging_rng = rng_state()
+        try:
+            tracker.start(config, output, saved_wandb_id)
+        finally:
+            restore_rng(logging_rng)
+        if tracker.run is not None:
+            tracker.run.summary.update({'parameters': sum(p.numel() for p in core.parameters()),
+                                        'train_records': len(train_dataset),
+                                        'effective_batch_size': config.train.batch_size * world_size * config.train.accumulate_grad_batches})
         OmegaConf.save(config, output / "config.yaml")
+        print(f"Run directory: {output}", flush=True)
         print(f"{config.generative.name}: {sum(p.numel() for p in core.parameters()):,} parameters; "
               f"{len(train_dataset)} training models; device={device}; ranks={world_size}; "
               f"attention={core.attention_backend}" +
@@ -196,6 +208,11 @@ def run(config):
                 optimizer.zero_grad(set_to_none=True)
                 ema.update(core)
                 global_step += 1
+                if rank == 0 and global_step % tracker.log_every == 0:
+                    tracker.log({"train_step/loss_rank0": loss.detach().item(),
+                                 "lr": scheduler.get_last_lr()[0], "epoch": epoch + 1,
+                                 **{f"train_step/{k}_rank0": v.detach().item() for k, v in components.items()
+                                    if not k.startswith("labels_")}}, global_step)
             totals[0] += loss.detach().double() * len(batch["mask"])
             totals[1] += len(batch["mask"])
             for key, value in components.items():
@@ -256,17 +273,37 @@ def run(config):
             with (output / "metrics.jsonl").open("a") as handle:
                 handle.write(json.dumps(metrics) + "\n")
             print(json.dumps(metrics), flush=True)
+            tracker.log({"epoch": epoch + 1, "train/loss": train_loss,
+                         **({"validation/loss": val_loss} if val_loss is not None else {}),
+                         **{f"train/{k}": v for k, v in train_terms.items()},
+                         **{f"validation/{k}": v for k, v in val_terms.items()},
+                         "lr": metrics["lr"],
+                         **({"gpu/peak_reserved_gib": torch.cuda.max_memory_reserved(device) / 2**30}
+                            if device.type == "cuda" else {})}, global_step)
             if checkpoint_round:
-                payload = {"format": "surpass_ca_v2", "config": resolved, "model": core.state_dict(),
+                payload = {"format": "surpass_ca_v3", "config": resolved, "model": core.state_dict(),
                            "ema": ema.model.state_dict(), "optimizer": optimizer.state_dict(),
                            "scheduler": scheduler.state_dict(), "epoch": epoch, "global_step": global_step,
-                           "rng_states": states, "supervision": supervision, 'embedding_recipe': plm_recipe}
+                           "rng_states": states, "supervision": supervision, 'embedding_recipe': plm_recipe,
+                           'wandb_run_id': tracker.run_id or saved_wandb_id}
                 atomic_save(payload, output / "last.pt")
                 atomic_save(payload, output / f"epoch_{epoch + 1:04d}.pt")
         if world_size > 1:
             dist.barrier()
-    if world_size > 1:
-        dist.destroy_process_group()
+
+
+def run(config):
+    tracker = WandbLogger()
+    exit_code = 0
+    try:
+        return _run(config, tracker)
+    except BaseException:
+        exit_code = 1
+        raise
+    finally:
+        tracker.finish(exit_code)
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def main(argv=None):

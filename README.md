@@ -14,7 +14,7 @@ all-atom output.
 The encoder processes amino-acid, position, chain-break, chemical and frozen
 **Profluent-E1-600m final-layer embeddings, single-sequence or with unpaired MSA context**. The decoder
 combines its sequence latent with noisy coordinates and time (FM) or anchor (BM).
-Default depths are 4 encoder and 10 decoder blocks, width 768, 12 heads. Persistent
+Default depths are 4 encoder and 10 decoder blocks, width 640, 10 heads (**98,217,849 parameters**, excluding frozen E1). Persistent
 latents are one-dimensional residue features. Relative-position/geometry biases
 and rank-32 projected attention-bias updates at decoder blocks 4 and 8 provide
 pair information without triangle updates or an evolving high-dimensional pair
@@ -42,6 +42,7 @@ See **[the complete PDB trial pipeline and loss equations](docs/pdb_trial.md)**.
 
 ```bash
 # Download 1000 protein-containing X-ray/EM entries at resolution <5 Å, then prepare/split:
+# Install MMseqs2 first (see Install below).
 bash scripts/run_pdb_trial.sh download
 bash scripts/run_pdb_trial.sh prepare
 bash scripts/run_pdb_trial.sh split
@@ -64,6 +65,31 @@ The guide covers sharding, multi-GPU training, resume, checkpoints and optional 
 The following sections also document the optional annotation framework; it is
 not enabled in the first PDB trial.
 
+## Pretraining check on L40S
+
+The defaults point to `/groups/sbinlab/clschf/datasets/PDB/prepared/{train,val}.jsonl`
+and `/groups/sbinlab/clschf/datasets/PDB/embedding`. W&B is enabled with project
+`SurPass`; authenticate with `wandb login` or your cluster's `WANDB_API_KEY`.
+Use `wandb.mode=offline` to log locally and sync later.
+
+At crop 256, the fp32 BM shape estimate for a **40 GB budget** is a maximum batch
+of **36**, with **32 suggested for profiling**. The default stays at 8 until a
+CUDA measurement is available. Dataset row count changes steps per epoch, while
+crop length and per-device batch determine GPU activation memory. The planner
+reads manifest counts on the cluster and probes full steps, including JVP,
+backward, initialized AdamW state, EMA and validation:
+
+```bash
+python -m scripts.plan_training --memory-gb 40 --probe --output outputs/l40s_capacity.json
+# After checking the probe result:
+python -m src.train train.batch_size=32
+```
+
+Fresh training and inference outputs append a UTC timestamp, for example
+`outputs/beckmann_20261222T123456_123456Z`. Resume uses the checkpoint's directory
+and continues its online W&B run. See [the pretraining review](docs/pretraining_check.md)
+for the calculation, study comparison, and launch/resume commands.
+
 ## Install
 
 Use **Python 3.12+** and install a suitable PyTorch build for your cluster first.
@@ -73,6 +99,8 @@ its default weights revision is pinned separately by the embedding script.
 
 ```bash
 pip install -e '.[structure,e1,test]'
+# Required for the identity-based split stage:
+conda install -c conda-forge -c bioconda mmseqs2
 ```
 
 Only NumPy embeddings are read during training/inference, so those jobs do not
@@ -88,14 +116,30 @@ python -m scripts.prepare_dataset \
   --input /path/to/pdb_mirror --output data/proteins --workers 16
 
 python -m scripts.split_dataset \
-  --manifest data/proteins/manifest.jsonl --val-fraction 0.01
+  --manifest data/proteins/manifest.jsonl --val-fraction 0.01 \
+  --sequence-identity 0.3 --coverage 0.8 --threads 16
 
 python -m scripts.prepare_embeddings \
   --fasta data/proteins/sequences.fasta --output data/embeddings_e1 \
   --msa-dir /path/to/local_a3m --device cuda
 ```
 
+Splitting streams manifests with progress bars and resolves each manifest directory
+once, avoiding per-structure symlink/metadata lookups on shared filesystems.
+Inline sequences need no cache reads; NPZ inputs read only the sequence array,
+once per record, using bounded I/O threads (`--workers 8` by default, `1` for
+serial reads). These sequences are retained in the split manifests. `--threads`
+controls MMseqs2 separately. The trial wrapper accepts `SPLIT_WORKERS`, defaulting
+to `WORKERS`.
+
 Preparation recursively finds PDB/mmCIF files, including `.ent` and gzip files.
+Startup uses multiprocessing for directory discovery and selected-download
+checks, with a `tqdm` bar before preparation. Selected downloads are checked with
+one `scandir` per shard directory, avoiding a separate remote `stat` for every
+file. `--preprocess-workers` defaults to `--workers`; the wrapper accepts
+`PREPROCESS_WORKERS`. Entry validation happens in the preparation workers without
+an additional whole-dataset size pass. `--force` skips loading the old manifest;
+otherwise loading it has a progress bar.
 **AtomWorks is the default parser/assembly/sequence pipeline.** `--assembly first`
 builds the first available biological assembly, falling back to the supplied
 asymmetric unit if no assembly is defined. `--assembly all`, `--assembly asym`,
@@ -112,6 +156,48 @@ as an automatic fallback. Rebuild caches with AtomWorks for production training.
 `errors.jsonl` records per-file preparation failures. Missing parser dependencies
 fail before processing starts.
 
+Preparation suppresses AtomWorks prints, logging, warnings and native stderr;
+messages followed by a successful parser fallback are not failed files. Only
+concrete preparation failures are grouped at the end and saved in `errors.jsonl`.
+Workers are **reused across files**, so each process imports AtomWorks once.
+`--workers` sets the maximum pool size. There are no per-worker RAM reservations,
+address-space limits, or atom/residue limits on concurrent work. Completed files
+are consumed immediately and memory logging is buffered.
+
+`--memory-budget-gb` controls **total memory charged to the job/step cgroup**
+when available, falling back to summed coordinator/worker RSS. The default is
+75% of the tightest detected allocation. Cgroup mounts are resolved through
+`/proc/self/mountinfo`, including custom Slurm mounts, namespace roots and parent
+limits. Startup prints the limiting source and saves `memory_limits.json`.
+Under Slurm, an unreadable job/step cgroup limit requires an explicit budget;
+node RAM and job-wide environment values do not establish the step limit.
+An explicit budget above a detected allocation is rejected.
+
+Memory is sampled about every 0.2 seconds. Cgroup accounting includes charged
+page cache and avoids double-counting shared process pages. The RSS fallback can
+count shared resident pages more than once. Under pressure,
+idle workers are released to free parser caches. If active work still exceeds the
+total budget, the largest resident worker is interrupted and its file is retried
+alone after other active work drains. A file that still exceeds the total budget
+on its solo retry is reported in `errors.jsonl`. Other worker crashes are also
+reported per file. Sampling cannot guarantee catching a sudden allocation spike;
+leave headroom below the job memory limit. For a 128 GiB allocation:
+
+```bash
+python -m scripts.prepare_dataset --input /path/to/pdb_mirror --output data/proteins \
+  --workers 64 --memory-budget-gb 96
+```
+
+`preparation_memory.jsonl` records source, reusable worker PID/task number,
+elapsed time, current RSS before/after each file, worker lifetime peak RSS,
+accounted total memory, summed RSS and memory retries. `preparation_runtime.jsonl`
+is flushed once per second with coordinator RSS and each worker's current RSS,
+PID and active input path, preserving diagnostic evidence if Slurm kills the job.
+The progress bar labels cgroup/RSS accounting. No leak inside AtomWorks has been
+established; idle-worker eviction releases retained memory when it becomes costly.
+Old `--worker-memory-gb` and `--max-active-atoms/--max-active-residues` arguments
+are accepted for command compatibility but ignored.
+
 Entries/assemblies are capped at **10,000 total polymer residues / 100,000 atoms**.
 Local input is capped at 64 MiB compressed and decompressed. A streaming metadata
 check rejects oversized assembly expansions before AtomWorks runs. Each retained
@@ -125,8 +211,8 @@ manifest invalidates old train/validation splits. The trial wrapper exposes
 `MAX_SEQUENCE_LENGTH` for explicit overrides.
 
 Outputs are `manifest.jsonl`, `structures/*.npz`, `sequences.fasta`, and
-`errors.jsonl`. Cached/exported coordinates are Å; physical geometry and losses
-use nm. Learned Cartesian inputs are **Å/16**, and the head outputs are multiplied
+`errors.jsonl`. All caches, dataset coordinates, noise, geometry, model outputs and exports
+use Å; raw coordinate MSE is Å². Learned Cartesian inputs are **Å/16**, and the head outputs are multiplied
 by **16 Å** (`model.coordinate_scale_angstrom=16.0`). BM transport times and
 boundary times follow the unguided recipe in Algorithm 2 of the supplied SBM
 paper. Optional residual normalization and final-layer gradient balancing are
@@ -150,10 +236,25 @@ Use `--msa-mode auto` for an explicitly allowed single-sequence fallback, or
 `--msa-mode single` for an ablation. More context costs GPU memory; adjust
 `--max-tokens`, `--max-homologs`, and `--window` to the available hardware.
 Empty/invalid/out-of-range/unknown-only FASTA chains are rejected before E1 loads.
-The trial wrapper passes `--manifest` to verify coordinate targets and constrain
-embedding extraction to sequences in the prepared dataset. Standalone extraction
-should supply it as well when generating training features. Rejection reports
-are `rejected_sequences_shard_NNNN.jsonl` inside the embedding directory.
+The trial wrapper passes `--manifest` to constrain embedding extraction to
+coordinate-backed sequences in the prepared dataset. By default,
+`--manifest-validation auto` streams the manifest and reuses validation metadata
+from the known preparation recipe, without reopening its coordinate caches.
+Older/unknown manifests and tighter requested sequence filters fall back to
+coordinate validation with bounded I/O threads. Use `--manifest-validation full`
+to audit every cache's current contents, including damage/deletion after
+preparation; auto mode trusts the recorded preparation results. Standalone
+extraction should also supply `--manifest` when generating training features.
+
+Startup has progress bars for manifest validation, sequence selection, cache
+directory scanning and cache checks. A single directory scan replaces per-file
+embedding existence checks, and existing cache metadata/MSA fingerprints are
+checked in parallel. `--workers 16` (alias `--preprocess-workers`) controls only
+these I/O threads; E1 loads once afterward and GPU extraction stays sequential.
+The wrapper forwards `PREPROCESS_WORKERS`, falling back to `WORKERS`.
+`embedding_preparation_shard_NNNN.json` reports metadata/cache validation counts,
+retained, cached and pending sequences. Rejections are recorded in
+`rejected_sequences_shard_NNNN.jsonl` inside the embedding directory.
 
 Extraction supports `--shard 0 --num-shards 4` (one distinct shard per GPU).
 Caches have shape `[L,1280]`, float16, plus per-sequence MSA fingerprints and a
@@ -198,23 +299,55 @@ python -m scripts.split_dataset \
   --manifest data/proteins/manifest.jsonl \
   --additional-manifest /chosen/ddi_manifest.jsonl \
   --additional-manifest /chosen/sequence_manifest.jsonl \
-  --output data/joint --val-fraction 0.01
+  --output data/joint --val-fraction 0.01 \
+  --sequence-identity 0.3 --coverage 0.8
 ```
 
-This produces combined `train.jsonl`, `val.jsonl`, and `sequences.fasta`. Train on
-the combined files with the additional source settings left null to avoid double
-loading. Exact chain sequences and conformers from one source stay in one split.
-For homology-separated validation supply `--clusters` with an MMseqs representative/
-member TSV covering all sequence hashes. Training rejects exact chain overlap
-between validation and all configured training sources. This check alone does
-not establish homology separation. Large connected groups can constrain splits.
+This produces combined `train.jsonl`, `val.jsonl`, an exactly deduplicated
+single-chain `sequences.fasta`, and `chain_map.jsonl` linking chain sequence hashes
+and cluster representatives to PDB entries, full structure records and splits.
+Train on the combined files with additional source settings left null to avoid
+double loading. `--sequence-identity 0.3 --coverage 0.8` runs MMseqs2 on individual
+chains at 30% identity with 80% coverage of both chains (`--cov-mode 0`). It uses
+alignment-derived identity and connected-component clustering; see the
+[MMseqs2 clustering criteria](https://github.com/soedinglab/MMseqs2/wiki#clustering-criteria).
+The generated table and recipe are `sequence_clusters.tsv` and
+`sequence_clustering.json`. Alternatively supply `--clusters` with a representative/
+member TSV covering all sequence hashes. Omitting both options uses exact
+sequences only and does not provide homology separation.
 
-By default, each manifest row is sampled uniformly. Optional
-`data.source_weights={structure:1,ddi_positive:1,ddi_negative:0.25,sequence:1}`
-assigns relative probability mass per source group and draws with replacement;
-only include groups present in the input. Omitted present groups receive mass 1.
-Group balancing is reproducible across epochs/ranks. Label reliability weights
-and structural weights are separate from source sampling probabilities.
+Every multimer connects all of its chain clusters. These connected groups, all
+conformers of a source, and all recognized copies/assemblies of one PDB entry
+stay entirely in one split. Large connected groups can constrain the validation
+fraction or make a split impossible. Training checks exact sequence, annotated
+cluster and PDB-entry overlap. MMseqs2 is a heuristic sequence search: these checks
+enforce separation of the supplied clusters, not an exhaustive pairwise identity
+guarantee across splits.
+
+With `data.sampling=auto` (default), split manifests use **cluster-first sampling**:
+shuffle chain cluster representatives once per epoch, choose a PDB entry uniformly
+within each cluster, then choose one full model/assembly uniformly for that entry.
+Repeated homomer chains do not add probability; extra conformers do not increase
+an entry's probability. A multimer can be selected through each distinct cluster
+it contains. All structure records remain available for random sampling; redundancy
+is controlled by cluster sampling rather than discarding alternative structures.
+The usual residue crop is applied after loading the full complex; set
+`data.crop_size=0` to train on all retained residues/chains. Custom filenames use
+`source` as entry identity unless an explicit `pdb_id` is supplied in the manifest.
+
+An epoch contains one draw per cluster (with tail padding for equal DDP step
+counts). The same seed/epoch reproduces sampling across workers and ranks.
+Validation evaluates fixed full records with the configured crop. Legacy manifests
+without `chain_clusters` retain uniform row sampling under `auto`; set
+`data.sampling=cluster` to require clustering, or `data.sampling=record` to select
+uniform rows explicitly. The PDB trial wrapper requires cluster sampling.
+
+Optional `data.source_weights={structure:1,ddi_positive:1,ddi_negative:0.25,sequence:1}`
+assigns relative mass per source kind and draws source/cluster pairs with
+replacement, followed by entry/model sampling. In record mode it balances rows
+within each source instead. Only include present kinds; omitted present kinds
+receive mass 1. Label reliability and structural weights are separate from these
+sampling probabilities.
 
 ## Train and generate
 
@@ -225,7 +358,7 @@ python -m src.train generative=beckmann train.precision=float32
 torchrun --standalone --nproc_per_node=4 -m src.train \
   data.train_manifest=data/joint/train.jsonl data.val_manifest=data/joint/val.jsonl
 
-python -m src.inference checkpoint=outputs/flow_matching/last.pt \
+python -m src.inference checkpoint=outputs/flow_matching_TIMESTAMP/last.pt \
   fasta=input.fasta embedding_dir=data/embeddings_e1 num_samples=20 \
   write_contact_maps=true
 ```
@@ -252,14 +385,16 @@ GPU (SM80+), Triton, float32/float16/bfloat16, and head dimension 16–256 that 
 power of two. The default head dimension is 64. Core PyTorch 2.5 environments
 remain supported through SDPA/explicit. All backends preserve chain gates,
 registers, padding and gradients through learned pair/contact/distance biases.
-Compilation errors on an otherwise eligible setup are surfaced; use `sdpa` or
-`explicit` to diagnose them. `auto` does not hide runtime/compiler/OOM failures.
+If an eligible Flex kernel exceeds the GPU's per-block resources, `auto` warns
+and uses SDPA for that device/dtype/head layout and grad mode for the rest of the
+process. Explicit `flex` requests still raise the original error. Other compiler
+errors and CUDA memory exhaustion are surfaced.
 
 **BM's complete generative loss always uses explicit attention**, for both its
 stopped-JVP target and matching prediction. Direct functorch transforms also take
 this exact path. Ordinary BM sampling and auxiliary forwards can use the configured
-accelerated backend. Changing kernels adds no weights; existing v2 checkpoint
-weights remain compatible. Older v2 recipes without this setting default to auto.
+accelerated backend. Kernel selection changes no weights or checkpoint keys.
+Legacy nm-based checkpoints still require their original code.
 
 ```bash
 # Force FlexAttention for CUDA FM training:
@@ -297,7 +432,7 @@ labels are reported as untrained instead of as binding probabilities.
 Inference writes Cα mmCIF/PDB samples, `generation.json`, and optional
 `scores.json` with per-residue quality and explicit-label-trained interaction
 scores. `write_contact_maps=true` also saves `ensemble_contacts.npz`: empirical
-Cα contact occupancy at 0.8 nm, chain/residue indices and an inter-chain mask.
+Cα contact occupancy at 8 Å (`cutoff_angstrom`), chain/residue indices and an inter-chain mask.
 Use the mask when analyzing interfaces. Samples remain in generation order;
 quality does not filter away flexible conformers. These maps describe generated
 samples, not experimental occupancies or dynamical transition rates.
@@ -305,8 +440,8 @@ samples, not experimental occupancies or dynamical transition rates.
 `last.pt`, periodic checkpoints, `config.yaml`, and `metrics.jsonl`
 contain the reproducible training state. No best checkpoint is selected from loss. Resume with `resume=.../last.pt`; the
 model/data/embedding/objective recipe and world size must remain unchanged.
-The new architecture uses checkpoint format `surpass_ca_v2`; old v1 models must
-be retrained. This repository does not ship newly trained weights.
+The angstrom recipe uses checkpoint format `surpass_ca_v3`. Earlier nm-based
+checkpoints need their original code; start a fresh run for this recipe. This repository does not ship newly trained weights.
 
 ## Validation
 

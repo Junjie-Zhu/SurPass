@@ -1,7 +1,8 @@
-checkpoint: ./outputs/beckmann/last.pt
+checkpoint: null  # Set checkpoint=/path/to/the/timestamped/training/run/last.pt.
 fasta: ./input.fasta
-embedding_dir: ./data/embeddings_e1
+embedding_dir: /groups/sbinlab/clschf/datasets/PDB/embedding
 output_dir: ./outputs/samples
+timestamp_output: true
 device: auto
 seed: 42
 num_samples: 10

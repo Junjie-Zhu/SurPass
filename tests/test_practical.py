@@ -100,11 +100,11 @@ def test_pair_bias_updates_support_coordinate_jvp_and_gradients(batch):
     model = SurPass(token_dim=32, num_layers=5, encoder_layers=1, num_heads=4, condition_dim=16,
                     time_dim=8, index_dim=8, plm_dim=0, pair_update_every=2, pair_rank=8)
     assert len(model.pair_updates) == 2
-    coords, direction, time = batch['coords'], torch.randn_like(batch['coords']), torch.tensor([.8, .9])
+    coords, direction, time = batch['coords'], torch.randn_like(batch['coords']) * 10.0, torch.tensor([.8, .9])
     _, jvp = torch.func.jvp(lambda x: model(batch, x, time), (coords,), (direction,))
     eps = 1e-3
     fd = (model(batch, coords + eps * direction, time) - model(batch, coords - eps * direction, time)) / (2 * eps)
-    torch.testing.assert_close(jvp, fd, atol=3e-4, rtol=.02)
+    torch.testing.assert_close(jvp, fd, atol=3e-3, rtol=.02)
     FlowMatching().loss(model, batch)[0].backward()
     assert model.pair_updates[0].projection.weight.grad.abs().sum() > 0
 
@@ -200,7 +200,7 @@ def test_sequence_only_end_to_end_checkpoint_records_real_labels(tmp_path, metho
     assert checkpoint['supervision']['interaction_labels'] == 2
     assert checkpoint['supervision']['idr_labels'] == 2
     assert checkpoint['supervision']['quality_labels'] == 0
-    assert checkpoint['format'] == 'surpass_ca_v2'
+    assert checkpoint['format'] == 'surpass_ca_v3'
 
 
 def test_e1_cache_rejects_changed_msa_without_loading_weights(tmp_path, monkeypatch):

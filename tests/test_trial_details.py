@@ -24,8 +24,8 @@ def test_cartesian_network_channels_are_angstrom_over_16(tiny_model, batch):
         first.remove()
         last.remove()
     mask = batch['mask']
-    torch.testing.assert_close(inputs[0], batch['coords'] * mask[..., None] * 10 / 16)
-    torch.testing.assert_close(prediction * 10, center(outputs[0] * 16, mask), atol=3e-6, rtol=2e-6)
+    torch.testing.assert_close(inputs[0], batch['coords'] * mask[..., None] / 16)
+    torch.testing.assert_close(prediction, center(outputs[0] * 16, mask), atol=3e-6, rtol=2e-6)
 
 
 def test_algorithm2_time_distributions():
@@ -63,8 +63,8 @@ def test_final_layer_balance_matches_actual_autograd(normalize):
     loss, terms = settings.beckmann(transport_pred, target, endpoint_pred, clean, mask, weights,
                                    head_features=hidden, output_scale=1.6)
     raw = masked_mse(transport_pred, target, mask)
-    tr = 2 * (weights * (raw / (raw.detach() + .01) if normalize else raw)).sum()
-    ep = 3 * (weights * masked_mse(endpoint_pred, rigid_align(clean, endpoint_pred, mask), mask)).sum()
+    tr = 2 * (weights * (raw / (raw.detach() + 1.0) if normalize else .01 * raw)).sum()
+    ep = .01 * 3 * (weights * masked_mse(endpoint_pred, rigid_align(clean, endpoint_pred, mask), mask)).sum()
     gtr, = torch.autograd.grad(tr, weight, retain_graph=True)
     gep, = torch.autograd.grad(ep, weight, retain_graph=True)
     torch.testing.assert_close(terms['bm_transport_gradient_norm'], gtr.norm())

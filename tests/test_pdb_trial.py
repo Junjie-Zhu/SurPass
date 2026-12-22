@@ -55,17 +55,17 @@ def test_alignment_has_stopped_fit_and_loss_has_finite_gradients():
 
 
 def test_smooth_lddt_matches_sigmoid_formula_and_empty_pairs():
-    gt = torch.tensor([[[0., 0, 0], [.38, 0, 0], [1., 0, 0], [5., 0, 0]]])
+    gt = torch.tensor([[[0., 0, 0], [3.8, 0, 0], [10., 0, 0], [50., 0, 0]]])
     pred = gt.clone()
-    pred[:, 1, 1] = .2
+    pred[:, 1, 1] = 2.0
     mask = torch.ones(1, 4, dtype=torch.bool)
     expected = []
     for i in range(4):
         for j in range(4):
             reference = (gt[0, i] - gt[0, j]).norm()
-            if i != j and reference < 1.5:
+            if i != j and reference < 15.0:
                 delta = ((pred[0, i] - pred[0, j]).norm() - reference).abs()
-                expected.append(1 - ((torch.tensor([.05, .1, .2, .4]) - delta) / .1).sigmoid().mean())
+                expected.append(1 - ((torch.tensor([.5, 1., 2., 4.]) - delta) / 1.0).sigmoid().mean())
     torch.testing.assert_close(StructureLoss().smooth_lddt(pred, gt, mask)[0], torch.stack(expected).mean())
     assert StructureLoss().smooth_lddt(pred[:, :1], gt[:, :1], mask[:, :1]).item() == 0
 

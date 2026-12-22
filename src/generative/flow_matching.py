@@ -8,22 +8,22 @@ from src.generative.common import cache_sequence, center, gaussian_like
 
 
 class FlowMatching:
-    def __init__(self, prediction="velocity", noise_scale=1.0, time_distribution="mix_beta",
+    def __init__(self, prediction="velocity", noise_scale_angstrom=10.0, time_distribution="mix_beta",
                  beta_alpha=1.9, beta_beta=1.0, time_epsilon=1e-4, loss_config=None):
         if prediction not in {"velocity", "coordinates"}:
             raise ValueError("FM prediction must be velocity or coordinates")
         if time_distribution not in {"uniform", "mix_beta"}:
             raise ValueError("Unknown FM time distribution")
-        if noise_scale <= 0 or not 0 < time_epsilon < 0.5 or min(beta_alpha, beta_beta) <= 0:
+        if noise_scale_angstrom <= 0 or not 0 < time_epsilon < 0.5 or min(beta_alpha, beta_beta) <= 0:
             raise ValueError("Invalid flow matching parameters")
-        self.prediction, self.noise_scale = prediction, noise_scale
+        self.prediction, self.noise_scale_angstrom = prediction, noise_scale_angstrom
         self.time_distribution, self.time_epsilon = time_distribution, time_epsilon
         self.beta_alpha, self.beta_beta = beta_alpha, beta_beta
         self.structure_loss = StructureLoss(**dict(loss_config or {}))
 
     def loss(self, model, batch):
         clean, mask = batch["coords"], batch["mask"]
-        noise = gaussian_like(clean, mask, self.noise_scale)
+        noise = gaussian_like(clean, mask, self.noise_scale_angstrom)
         time = torch.rand(len(clean), device=clean.device)
         if self.time_distribution == "mix_beta":
             beta = torch.distributions.Beta(self.beta_alpha, self.beta_beta).sample(time.shape).to(clean.device)
@@ -42,7 +42,7 @@ class FlowMatching:
         mask = features["mask"]
         shape = (*mask.shape, 3)
         prototype = torch.zeros(shape, device=mask.device)
-        coords = gaussian_like(prototype, mask, self.noise_scale, generator)
+        coords = gaussian_like(prototype, mask, self.noise_scale_angstrom, generator)
         for step in range(steps):
             time = torch.full((len(mask),), step / steps, device=mask.device)
             output = model(features, coords, time)

@@ -157,7 +157,7 @@ def check_entry_size(path, assembly='first', max_entry_residues=DEFAULT_MAX_ENTR
         copies = max(1, operators) if assembly != 'asym' else 1
         if atoms * copies > max_entry_atoms or len(residues) * copies > max_entry_residues:
             raise EntryTooLarge('assembly_too_large: conservative PDB expansion estimate exceeds cap')
-        return
+        return {'atoms': max(atoms, atoms * copies), 'residues': max(len(residues), len(residues) * copies)}
     table, atoms, modeled = _cif_size_metadata(lines, max_entry_atoms, max_entry_residues)
     entity_positions = defaultdict(set)
     for entity, position in zip(table.get('_entity_poly_seq.entity_id', []), table.get('_entity_poly_seq.num', [])):
@@ -183,6 +183,13 @@ def check_entry_size(path, assembly='first', max_entry_residues=DEFAULT_MAX_ENTR
         if nres > max_entry_residues or natoms > max_entry_atoms:
             raise EntryTooLarge(f'assembly_too_large: {aid} has estimated {nres} residues/{natoms} atoms; '
                              f'caps {max_entry_residues}/{max_entry_atoms}')
+    # AtomWorks can retain the asymmetric unit and every requested assembly at
+    # once. Bound their combined expansion too, not just each individual copy.
+    nres = max(sum(lengths.values()), sum(generated[aid][0] for aid in selected))
+    natoms = max(sum(atoms.values()), sum(generated[aid][1] for aid in selected))
+    if nres > max_entry_residues or natoms > max_entry_atoms:
+        raise EntryTooLarge(f'assemblies_too_large: selected assemblies total {nres} residues/{natoms} atoms')
+    return {'atoms': natoms, 'residues': nres}
 
 
 def filter_structure(arrays, min_sequence_length=DEFAULT_MIN_SEQUENCE_LENGTH,

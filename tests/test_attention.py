@@ -133,6 +133,7 @@ def test_cuda_selection_checks_old_torch_hardware_and_head_shape_without_a_gpu(m
     query = SimpleNamespace(device=torch.device('cuda'), dtype=torch.float32, shape=(1, 2, 5, 64))
     monkeypatch.setattr(kernels, '_torch_version', lambda: (2, 5))
     assert resolve_backend('auto', query) == 'sdpa'
+
     with pytest.raises(RuntimeError, match='>=2.6'):
         resolve_backend('flex', query)
     monkeypatch.setattr(kernels, '_torch_version', lambda: (2, 8))
@@ -145,3 +146,86 @@ def test_cuda_selection_checks_old_torch_hardware_and_head_shape_without_a_gpu(m
     query.shape = (1, 2, 5, 64)
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (7, 5))
     assert resolve_backend('auto', query) == 'sdpa'
+
+
+@pytest.mark.parametrize('kind', [GatedAttention, ChainGatedAttention])
+@pytest.mark.parametrize('grad_enabled', [False, True])
+def test_auto_flex_resource_failure_falls_back_with_correct_outputs_and_gradients(kind, grad_enabled, monkeypatch):
+    import importlib
+    kernels = importlib.import_module('src.model.attention')
+    layers = importlib.import_module('src.model.layers')
+    original_resolve = kernels.resolve_backend
+    calls = []
+
+    # Exercise the CUDA dispatch branch using real CPU tensors; no CUDA compiler
+    # is available locally. Only the compiled kernel is replaced with the exact
+    # resource failure reported by the cluster's Inductor/Triton stack.
+    def eligible(requested, query):
+        return 'flex' if requested in {'auto', 'flex'} else original_resolve(requested, query)
+
+    def fail(*args):
+        calls.append(1)
+        raise RuntimeError('No valid triton configs. OutOfMemoryError: out of resource: '
+                           'triton_tem_fused_2 Required: 114944 Hardware limit:101376')
+
+    monkeypatch.setattr(kernels, 'resolve_backend', eligible)
+    monkeypatch.setattr(layers, 'resolve_backend', eligible)
+    monkeypatch.setattr(kernels, '_get_flex_attention', lambda: fail)
+    monkeypatch.setattr(kernels, '_FLEX_RESOURCE_FAILURES', {})
+    reference = kind(64, 4, 'sdpa')
+    candidate = copy.deepcopy(reference)
+    candidate.attention_backend = 'auto'
+    mask = torch.tensor([[True] * 5, [True, True, True, False, False], [False] * 5])
+    chain = torch.tensor([[0, 0, 1, 1, 1]] * 3)
+    cross = chain[:, :, None] != chain[:, None, :]
+    tokens = torch.randn(3, 5, 64, requires_grad=True)
+    bias = torch.randn(3, 4, 5, 5, requires_grad=True)
+    other_tokens = tokens.detach().clone().requires_grad_()
+    other_bias = bias.detach().clone().requires_grad_()
+    def forward(model, inputs, pair_bias):
+        with torch.set_grad_enabled(grad_enabled):
+            return model(inputs, pair_bias, mask, cross)
+
+    with pytest.warns(RuntimeWarning, match='auto is using SDPA') as warnings_seen:
+        actual = forward(candidate, other_tokens, other_bias)
+    assert len(warnings_seen) == 1 and len(calls) == 1
+    expected = forward(reference, tokens, bias)
+    torch.testing.assert_close(actual, expected)
+    assert actual[2].count_nonzero() == 0
+    if grad_enabled:
+        projection = torch.randn_like(actual)
+        (actual * projection).sum().backward()
+        (expected * projection).sum().backward()
+        torch.testing.assert_close(other_bias.grad, bias.grad)
+        torch.testing.assert_close(other_tokens.grad, tokens.grad)
+        assert other_bias.grad.abs().sum() > 0
+        for wanted, got in zip(reference.parameters(), candidate.parameters()):
+            torch.testing.assert_close(wanted.grad, got.grad)
+    # Repeated calls and the second chain branch do not retry failed compilation.
+    forward(candidate, other_tokens, other_bias)
+    assert len(calls) == 1
+    assert kernels.flex_resource_fallbacks()[0]['head_dimension'] == 16
+    assert kernels.flex_resource_fallbacks()[0]['grad_enabled'] is grad_enabled
+    # The strict backend remains strict even after auto has recorded a failure.
+    candidate.attention_backend = 'flex'
+    with pytest.raises(RuntimeError, match='Hardware limit'):
+        forward(candidate, other_tokens, other_bias)
+
+
+@pytest.mark.parametrize('error', [RuntimeError('compiler programming error'),
+                                 torch.cuda.OutOfMemoryError('CUDA out of memory')])
+def test_auto_does_not_hide_unrelated_compile_errors_or_cuda_oom(error, monkeypatch):
+    import importlib
+    kernels = importlib.import_module('src.model.attention')
+    monkeypatch.setattr(kernels, 'resolve_backend', lambda requested, query: 'flex')
+    monkeypatch.setattr(kernels, '_FLEX_RESOURCE_FAILURES', {})
+    def fail(*args):
+        raise error
+    monkeypatch.setattr(kernels, '_get_flex_attention', lambda: fail)
+    q = torch.randn(1, 2, 5, 16)
+    bias = torch.randn(1, 2, 5, 5)
+    allowed = torch.ones(1, 5, 5, dtype=torch.bool)
+    with pytest.raises(type(error)) as raised:
+        attention(q, q, q, bias, allowed, 'auto')
+    assert raised.value is error
+    assert not kernels.flex_resource_fallbacks()

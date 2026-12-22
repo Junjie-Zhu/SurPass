@@ -50,13 +50,13 @@ def test_chain_permutation_equivariance(tiny_model):
 
 def test_full_coordinate_jvp_matches_finite_difference(tiny_model, batch):
     coords = batch["coords"].clone()
-    direction = center(torch.randn_like(coords), batch["mask"])
+    direction = center(torch.randn_like(coords) * 10.0, batch["mask"])
     time = torch.tensor([.8, .9])
     _, tangent = torch.func.jvp(lambda x: tiny_model(batch, x, time), (coords,), (direction,))
     epsilon = 1e-3
     difference = (tiny_model(batch, coords + epsilon * direction, time)
                   - tiny_model(batch, coords - epsilon * direction, time)) / (2 * epsilon)
-    torch.testing.assert_close(tangent, difference, atol=2e-4, rtol=.01)
+    torch.testing.assert_close(tangent, difference, atol=2e-3, rtol=.01)
 
 
 @pytest.mark.parametrize('remove_rigid', [False, True])
@@ -93,9 +93,9 @@ def test_beckmann_stopped_gradient_matches_reference(tiny_model, batch, remove_r
                 shape[b, valid] = (u - fitted.reshape(-1, 3)).float()
         jvp = shape
     target = prediction.detach() + jvp.detach()
-    expected = masked_mse(prediction, target, mask).mean()
+    expected = .01 * masked_mse(prediction, target, mask).mean()
     endpoint_prediction = reference(batch, ie, omega)
-    expected = expected + masked_mse(endpoint_prediction, rigid_align(clean, endpoint_prediction, mask), mask).mean()
+    expected = expected + .01 * masked_mse(endpoint_prediction, rigid_align(clean, endpoint_prediction, mask), mask).mean()
     expected = expected + StructureLoss().smooth_lddt(endpoint_prediction, clean, mask).mean()
     expected.backward()
     torch.testing.assert_close(loss, expected, atol=2e-6, rtol=2e-5)

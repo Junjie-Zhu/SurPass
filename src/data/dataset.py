@@ -49,7 +49,7 @@ class StructureDataset(Dataset):
         coords = coords - coords.mean(0, keepdim=True)
         if self.augment:
             coords = centered_random_rotation(coords, generator)
-        sample["coords"] = coords / 10.0  # Physical nm; network scales Cartesian channels to Å/16.
+        sample["coords"] = coords  # Å throughout; only learned Cartesian channels are scaled by Å/16.
         sample["mask"] = torch.ones(len(selected), dtype=torch.bool)
         sample["chain_break"] = chain_breaks(sample["chain_index"], sample["residue_index"])
         sample["id"] = record["id"]

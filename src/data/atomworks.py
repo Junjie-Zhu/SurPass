@@ -104,7 +104,9 @@ def read_atomworks(path, all_models=False, assembly='first'):
                 raise ValueError(f'Requested assembly {assembly} is absent')
             selected = {assembly: assemblies[assembly]}
         for aid, stack in selected.items():
-            frames = list(stack) if stack.coord.ndim == 3 else [stack]
+            # Iterating an AtomArrayStack creates per-model arrays; do not retain
+            # copies of every all-atom frame just to extract one Cα model.
+            frames = iter(stack) if stack.coord.ndim == 3 else (stack,)
             for i, atoms in enumerate(frames):
                 if i and not all_models:
                     break

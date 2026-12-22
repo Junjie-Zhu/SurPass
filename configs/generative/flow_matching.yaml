@@ -1,6 +1,6 @@
 name: flow_matching
 prediction: velocity
-noise_scale: 1.0  # nm, centered over the entire system
+noise_scale_angstrom: 10.0  # Å, centered over the entire system
 time_distribution: mix_beta  # IDPFold2: 98% Beta(1.9,1), 2% uniform
 beta_alpha: 1.9
 beta_beta: 1.0

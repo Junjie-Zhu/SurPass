@@ -3,6 +3,7 @@
 import copy
 import os
 import random
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,25 @@ def setup_device(requested="auto"):
 
 def to_device(batch, device):
     return {k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+
+
+def prepare_output_dir(config, rank=0, world_size=1):
+    """One UTC timestamp per fresh trial; all ranks and resumed jobs share a path."""
+    result = [None]
+    if rank == 0:
+        if config.get('resume'):
+            output = Path(config.resume).resolve().parent
+        else:
+            output = Path(config.output_dir).expanduser()
+            if config.get('timestamp_output', True):
+                stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')
+                output = output.with_name(f'{output.name}_{stamp}')
+        output.mkdir(parents=True, exist_ok=bool(config.get('resume')) or not config.get('timestamp_output', True))
+        result[0] = str(output.resolve())
+    if world_size > 1:
+        dist.broadcast_object_list(result, src=0)
+    config.output_dir = result[0]
+    return Path(result[0])
 
 
 class EMA:

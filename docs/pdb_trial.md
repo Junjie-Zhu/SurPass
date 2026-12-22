@@ -14,6 +14,7 @@ Install a suitable PyTorch/CUDA build, then:
 
 ```bash
 pip install -e '.[structure,e1,test]'
+conda install -c conda-forge -c bioconda mmseqs2
 ```
 
 The pipeline has five independently runnable stages: `download`, `prepare`,
@@ -74,6 +75,8 @@ The script optionally prepares downloads directly with `download_pdb
 | `MAX_FILE_MB` / `--max-file-mb` | 64 MiB | Compressed and decompressed local input size before parsing |
 | `MIN_SEQUENCE_LENGTH` / `--min-sequence-length` | 20 | Full chain sequence and minimum observed, valid Cα count |
 | `MAX_SEQUENCE_LENGTH` / `--max-sequence-length` | 2048 | Full chain sequence, preparation and E1 input selection |
+| `MEMORY_BUDGET_GB` / `--memory-budget-gb` | Automatic | Total cgroup-charged memory (RSS fallback); 75% of tightest detected allocation |
+| `PREPROCESS_WORKERS` / `--preprocess-workers` | `WORKERS` | Processes for directory discovery and selected-file checks |
 
 The sequence interval is **inclusive**, with no truncation to make a chain fit.
 CIF metadata and atom rows are streamed before AtomWorks. Assembly operator
@@ -98,6 +101,39 @@ records counts and the limits used. Cache recipes include the filters, so change
 rebuild old caches. A changed manifest invalidates old train/validation splits;
 rerun `split`. If all targets are discarded, manifest/FASTA are cleared and
 preparation stops, preventing an old dataset from being reused accidentally.
+
+AtomWorks output is muted; recovered parser messages do not count as failures.
+Actual failures are summarized at completion. Workers are reused across entries,
+amortizing AtomWorks imports. Worker concurrency is controlled solely by total
+cgroup-charged memory, or summed coordinator/worker RSS when unavailable. Entry/sequence limits in the table
+are dataset eligibility filters, checked inside the preparation workers.
+
+The detector resolves custom cgroup mount paths, namespaces and ancestor limits.
+Node RAM does not establish a Slurm job/step allocation. If a Slurm cgroup limit
+cannot be read, set an explicit budget based on the actual job/step limit.
+Budgets above a detected allocation are rejected. `memory_limits.json` records
+all detected limits and the selected budget.
+
+At approximately 0.2-second intervals, the scheduler reads cgroup usage where
+available, otherwise Linux procfs/macOS libproc process RSS. Under memory pressure it releases idle workers
+first. If active work still exceeds the total budget, it interrupts the largest
+resident worker and retries that file alone after other active files finish. A
+file that still exceeds the total budget is reported in `errors.jsonl`.
+No per-worker memory limits or aggregate atom/residue admission limits apply.
+Sampling can miss sudden allocation spikes; keep headroom below the job limit.
+
+`preparation_memory.jsonl` records worker PID/task number, elapsed time, current
+RSS before/after each file, lifetime peak RSS, total accounted memory, summed RSS
+and retries. `preparation_runtime.jsonl` flushes a snapshot of coordinator/worker
+RSS and active file paths once per second for post-OOM diagnosis. Other log writes
+are buffered. The progress bar shows the accounting source.
+Discovery/selected-file checks have a progress bar before the preparation bar;
+selected files are checked with one directory listing per PDB shard. `--force`
+skips old-manifest loading. For a 128 GiB job allocation:
+
+```bash
+WORKERS=64 MEMORY_BUDGET_GB=96 bash scripts/run_pdb_trial.sh prepare
+```
 
 Override limits consistently across stages, for example:
 
@@ -146,17 +182,30 @@ module. Choose one extraction recipe per directory. For GPU embedding shards,
 run distinct `EMBED_SHARD=0 ... N-1 EMBED_SHARDS=N` commands and wait for every
 shard to finish before training. Each default shard loads frozen E1 independently.
 
-The wrapper explicitly selects **E1** and passes the prepared manifest through
-`--manifest`. Before loading E1 weights, it validates the referenced coordinate
-targets and accepts only their sequence hashes. Standalone extraction can pass
-the same option:
+The wrapper explicitly selects **E1** and passes `--manifest`. Before loading E1
+weights, extraction reads the manifest as a stream and accepts only its target
+sequence hashes. The default `--manifest-validation auto` reuses validation
+metadata from the known preparation recipe without reopening every NPZ/NPY.
+Older manifests and stricter extraction filters fall back to coordinate checks
+with bounded I/O threads. Use `--manifest-validation full` to reread every cache
+and detect corruption/deletion after preparation; auto trusts preparation metadata.
+Standalone extraction can pass the same options:
 
 ```bash
 python -m scripts.prepare_e1_embeddings \
   --fasta data/pdb_trial/prepared/sequences.fasta \
   --manifest data/pdb_trial/prepared/manifest.jsonl \
-  --output data/pdb_trial/embeddings_e1_single --msa-mode single
+  --output data/pdb_trial/embeddings_e1_single --msa-mode single --workers 16
 ```
+
+Manifest validation, sequence selection, cache directory scanning and cache
+checks have separate progress bars. `--workers` (alias `--preprocess-workers`)
+controls startup I/O threads; GPU extraction still loads one E1 model and runs
+sequentially. The wrapper forwards `PREPROCESS_WORKERS`, defaulting to `WORKERS`.
+Existing embeddings are discovered by one directory listing, then metadata/MSA
+fingerprints are checked in parallel. The startup report
+`embedding_preparation_shard_NNNN.json` records how many models used preparation
+metadata versus coordinate reads, and how many sequences are cached/pending.
 
 E1 also filters full FASTA chains to 20–2048 residues and drops empty, invalid,
 or unknown-only sequences before looking for MSAs/loading model weights. FASTA
@@ -179,6 +228,10 @@ paired inter-chain MSA. `single` supplies only `query` to the same frozen E1.
 
 ### Train, inspect and resume
 
+Defaults now use the dense 98.2M model, angstrom coordinates, W&B, and timestamped
+trial directories. See [the pretraining review](pretraining_check.md) for the
+cluster paths and the 40 GB memory calculation/probe.
+
 ```bash
 # One GPU, plain BM, full default model:
 bash scripts/run_pdb_trial.sh train
@@ -190,8 +243,9 @@ NPROC=4 BATCH_SIZE=2 bash scripts/run_pdb_trial.sh train
 bash scripts/run_pdb_trial.sh train train.epochs=10 data.crop_size=128 train.batch_size=1
 
 # Resume the same recipe; the saved run config is authoritative:
-python -m src.train --config outputs/pdb_trial_beckmann/config.yaml \
-  resume=outputs/pdb_trial_beckmann/last.pt train.epochs=50
+RUN=outputs/pdb_trial_beckmann_TIMESTAMP  # Use the directory printed at startup.
+python -m src.train --config "$RUN/config.yaml" \
+  "resume=$RUN/last.pt" train.epochs=50
 ```
 
 To run every stage in a single-sequence trial, explicitly select that context:
@@ -225,12 +279,54 @@ rotation and selected-row E1 embedding lookup remain on the data path. Repeated
 preparation reuses unchanged sources/caches; `--force` rebuilds them. The legacy
 NPZ format is still supported by `--cache-format npz`.
 
-The split groups exact chain sequences and same-source conformers, and requires
-at least five validation records in this pipeline. It writes `train.jsonl`,
-`val.jsonl`, and a deduplicated chain `sequences.fasta`. Optional `CLUSTERS` points
-to an MMseqs representative/member TSV for homology-aware grouping. The default
-exact-sequence split is a development split, not a homology-separated benchmark.
-No experimental PPI, artificial negative, IDR or confidence annotations are used.
+The wrapper clusters individual, exactly deduplicated chain sequences using
+MMseqs2 at **30% identity and 80% coverage of both chains**. It uses alignment-derived
+identity (`--alignment-mode 3 --seq-id-mode 0`), symmetric coverage (`--cov-mode 0`),
+and single-step connected-component clustering (`--cluster-mode 1`). The options
+follow the [MMseqs2 guide](https://github.com/soedinglab/MMseqs2/wiki#clustering-criteria).
+Change the thresholds with `SEQUENCE_IDENTITY`, `CLUSTER_COVERAGE`, and CPU usage
+with `CLUSTER_THREADS` (defaults to `WORKERS`); `MMSEQS` selects the executable.
+Alternatively `CLUSTERS=/path/to/table.tsv` supplies a representative/member table
+covering every hash in `sequences.fasta` and skips running MMseqs2.
+
+The split joins all chain clusters occurring in each multimer, all same-source
+conformers and all recognized records of one PDB entry. Every resulting connected
+group stays in one split, so a partner chain cannot leak through a different
+complex. At least five validation records are required in this pipeline; connected
+groups can force a larger validation set or prevent a split. Sequence search is
+heuristic, so separation of these clusters is not an exhaustive all-pairs identity
+guarantee. No annotation sources are used in this trial.
+
+Outputs include `train.jsonl`, `val.jsonl`, `sequences.fasta`, `sequence_clusters.tsv`,
+`sequence_clustering.json` (input digest and parameters), `split_summary.json`, and
+`chain_map.jsonl`. Each chain-map row links a sequence hash and cluster representative
+to its chain index, PDB ID, full structure record and split. Standard PDB mirror
+filenames supply the PDB ID; custom names fall back to `source`, or can supply
+`pdb_id` explicitly. The manifests carry aligned `sequence_keys`/`chain_clusters`
+lists, preserving repeated assembly chains.
+
+The wrapper trains with `data.sampling=cluster`: shuffle representatives, visit
+each chain cluster once per epoch, choose an entry uniformly, and then choose a
+full model/assembly uniformly from that entry. Homomer copies and extra conformers
+do not increase an entry's within-cluster mass. A multimer can be selected through
+each distinct chain cluster it contains. Structures remain available within clusters;
+sequence deduplication does not delete alternative conformations. An epoch now has
+one draw per cluster, with DDP tail padding to keep step counts equal across ranks.
+Validation evaluates all its records deterministically. Startup summaries report
+cluster counts and epoch draw counts as well as record counts.
+
+Rerun `split` for existing prepared caches to add this metadata; no structure
+repreparation or embedding extraction is needed if the sequences are unchanged.
+The direct split CLI still permits an exact-sequence development split when neither
+`--sequence-identity` nor `--clusters` is given. Direct training uses
+`data.sampling=auto`: annotated manifests select cluster sampling, legacy manifests
+fall back to uniform rows. `data.sampling=record` restores row sampling explicitly.
+Full structures are selected before the existing 256-residue crop. For every
+retained residue/chain, disable the crop:
+
+```bash
+bash scripts/run_pdb_trial.sh train data.crop_size=0
+```
 
 ## Coordinate augmentation and alignment
 
@@ -255,18 +351,16 @@ the unmodified fixed-frame BM theory transfers unchanged to this adaptation.
 
 ## Exact losses
 
-Caches and exported structures use **Å**. Dataset labels, interpolants, noise,
-public model outputs, and geometric losses use **nm**. At the learned Cartesian
-projection the input is divided by `16/10 = 1.6`, exactly **x_Å/16**. The linear
-coordinate head produces dimensionless values, multiplied by `1.6` to restore
-nm, exactly **output ×16 Å**. This applies to BM endpoints and FM coordinates/
-velocities. `model.coordinate_scale_angstrom=16.0` controls both boundaries.
-Geometric attention distance bases and lDDT continue to use physical nm. No
-structure cache regeneration is needed, and noise remains at its existing 1 nm
-standard deviation before whole-complex centering. Older v2 inference recipes
-without the scale field retain their original direct-nm projection/head.
+Caches, dataset labels, interpolants, noise, public model outputs, and geometric
+losses all use **Å**. Learned Cartesian inputs are **x_Å/16**; the dimensionless
+coordinate head is multiplied by **16 Å**. This applies to BM endpoints and FM
+coordinates/velocities. `model.coordinate_scale_angstrom=16.0` controls both
+boundaries. Distance bases extend to `model.distance_max_angstrom=30.0`; Gaussian
+noise uses `generative.noise_scale_angstrom=10.0` before whole-complex centering.
+Prepared caches stay unchanged. New checkpoints use `surpass_ca_v3`; legacy
+nm-based checkpoints need their original code and cannot be silently resumed.
 
-Define masked, per-complex coordinate error in nm² by
+Define masked, per-complex coordinate error in Å² by
 
 \[
 \operatorname{MSE}_m(a,b)=\frac{\sum_i m_i\|a_i-b_i\|^2}{3\sum_i m_i}.
@@ -301,14 +395,14 @@ L_{\mathrm{endpoint}}=\mathbb E\,\operatorname{MSE}_m
 \left(\hat x_s,\operatorname{sg}[\operatorname{Align}(x,\hat x_s)]\right).
 \]
 
-For observed, distinct residue pairs with reference distance below 1.5 nm, define
+For observed, distinct residue pairs with reference distance below 15 Å, define
 `Delta_ij = |d_pred_ij - d_gt_ij|`. The smooth lDDT loss is
 
 \[
 L_{\mathrm{smooth}}=
 \mathbb E\left[\frac{1}{|P|}\sum_{(i,j)\in P}
-\left(1-\frac14\sum_{\tau\in\{0.05,0.10,0.20,0.40\}}
-\sigma\left(\frac{\tau-\Delta_{ij}}{0.10}\right)\right)\right].
+\left(1-\frac14\sum_{\tau\in\{0.5,1.0,2.0,4.0\}}
+\sigma\left(\frac{\tau-\Delta_{ij}}{1.0}\right)\right)\right].
 \]
 
 It covers both intra- and inter-chain pairs present in the reference crop.
@@ -316,14 +410,16 @@ An example without valid pairs contributes zero. The plain sigmoid form has a
 constant loss floor of about 0.196 even for perfect geometry; it is not a hard
 lDDT score or a confidence label. Alignment is unnecessary for this distance term.
 
+`losses.coordinate_mse_weight=0.01` Å⁻² preserves the previous numerical
+MSE/lDDT balance and gradient scale while reporting raw MSE in Å².
 **The first trial uses exactly**
 
 \[
-\boxed{L=L_{\mathrm{transport}}+L_{\mathrm{endpoint}}+L_{\mathrm{smooth}}.}
+\boxed{L=0.01(L_{\mathrm{transport}}+L_{\mathrm{endpoint}})+L_{\mathrm{smooth}}.}
 \]
 
-The default keeps all three coefficients at 1, with no residual normalization or
-gradient balancing, as requested for the plain first trial. There is no bond/
+The three named term weights remain 1, with the explicit 0.01 Å⁻² coordinate
+conversion coefficient and no residual normalization or gradient balancing. There is no bond/
 contact classification, PPI, IDR, interface or confidence loss. Set
 `losses.smooth_lddt_weight=0` for a BM-MSE ablation. Structural reliability weights
 remain available for mixed datasets; ordinary PDB records have unit weight.
@@ -383,8 +479,10 @@ MSA_MODE=single bash scripts/run_pdb_trial.sh train \
 ```
 
 With `r_b = MSE_m(T(I_t),y_t)`, normalization uses
-`r_b / stop_gradient(r_b + bm_transport_epsilon)`. The default epsilon is 0.01
-**in this code's nm²/3N residual convention**. This transfers the paper's recipe
+`r_b / stop_gradient(r_b + bm_transport_epsilon_angstrom2)`. The default epsilon
+is **1.0 Å²** in the 3N residual convention. The normalized transport ratio is
+dimensionless and is not multiplied by `coordinate_mse_weight`; endpoint and FM
+MSE still receive that factor. This transfers the paper's recipe
 form, not its image-latent numerical scale. It applies only to transport.
 
 Let `g_tr` and `g_end` be final linear coordinate-weight gradients of the two

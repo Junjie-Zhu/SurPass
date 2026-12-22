@@ -16,14 +16,14 @@ def masked_bce(logits, targets, weights):
     return weighted_mean(loss.flatten(), (weights * valid).flatten())
 
 
-def ca_lddt(candidate, reference, features, cutoff=1.5):
-    """Rotation-invariant Cα lDDT target; nm, excluding self and unobserved residues."""
+def ca_lddt(candidate, reference, features, cutoff_angstrom=15.0):
+    """Rotation-invariant Cα lDDT target; Å, excluding self and unobserved residues."""
     with torch.no_grad():
         true = torch.cdist(reference.float(), reference.float())
         predicted = torch.cdist(candidate.float(), candidate.float())
-        valid = pair_mask(features) & (true < cutoff) & (true > 1e-6)
+        valid = pair_mask(features) & (true < cutoff_angstrom) & (true > 1e-6)
         delta = (predicted - true).abs()
-        thresholds = delta.new_tensor([.05, .1, .2, .4])
+        thresholds = delta.new_tensor([.5, 1., 2., 4.])
         scores = (delta[..., None] < thresholds).float().mean(-1)
         counts = valid.sum(-1)
         target = (scores * valid).sum(-1) / counts.clamp_min(1)
@@ -55,7 +55,7 @@ class AnnotatedObjective(nn.Module):
             # the input structure scored against itself. Full rollout calibration is future work.
             with torch.no_grad():
                 clean, mask = subset['coords'], subset['mask']
-                noise = gaussian_like(clean, mask, self.method.noise_scale)
+                noise = gaussian_like(clean, mask, self.method.noise_scale_angstrom)
                 t = .2 + .75 * torch.rand(len(clean), device=clean.device)
                 xt = (1 - t[:, None, None]) * noise + t[:, None, None] * clean
                 condition = torch.full_like(t, self.method.read_anchor) if isinstance(self.method, BeckmannMap) else t
@@ -72,7 +72,7 @@ class AnnotatedObjective(nn.Module):
             valid = pair_mask(batch) & (batch['chain_index'][:, :, None] != batch['chain_index'][:, None, :])
             valid = valid & structural[:, None, None]
             distance = torch.cdist(batch['coords'].float(), batch['coords'].float())
-            target = distance < .8
+            target = distance < 8.0
             logits = output['contact_logits'].float()
             # Equal contribution from present/absent contacts, separately per example.
             value = torch.zeros(len(logits), device=logits.device)

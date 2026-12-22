@@ -89,11 +89,12 @@ class AnnotationHeads(nn.Module):
             no_self = valid & ~torch.eye(len(chain[0]), dtype=torch.bool, device=chain.device)[None]
             intra = no_self & ~cross
             pools, summaries = [], []
+            quality_scale_angstrom = 10.0
             for select in (intra, cross):
-                weight = torch.exp(-distance2 / 2) * select
+                weight = torch.exp(-distance2 / (2 * quality_scale_angstrom**2)) * select
                 pools.append(weight.to(tokens.dtype) @ tokens / weight.sum(-1, keepdim=True).clamp_min(1e-6))
                 summaries.extend([weight.sum(-1).log1p(),
-                                  (distance2 * weight).sum(-1) / weight.sum(-1).clamp_min(1e-6)])
+                                  (distance2 / quality_scale_angstrom**2 * weight).sum(-1) / weight.sum(-1).clamp_min(1e-6)])
             quality_input = torch.cat([tokens, *pools, torch.stack(summaries, -1).to(tokens.dtype)], -1)
             output['quality_logits'] = self.quality(quality_input).squeeze(-1)
         return output

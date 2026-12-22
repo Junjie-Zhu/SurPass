@@ -7,9 +7,9 @@ def center(coords, mask):
     return (coords - mean) * mask[..., None]
 
 
-def gaussian_like(coords, mask, scale=1.0, generator=None):
+def gaussian_like(coords, mask, scale_angstrom=10.0, generator=None):
     noise = torch.randn(coords.shape, dtype=coords.dtype, device=coords.device, generator=generator)
-    return center(noise * scale, mask)
+    return center(noise * scale_angstrom, mask)
 
 
 from src.losses.coordinates import masked_mse, weighted_mean

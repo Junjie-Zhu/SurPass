@@ -1,7 +1,7 @@
 """Named BM/FM structure losses; paper weighting is explicitly opt-in.
 
-BM = transport MSE + aligned endpoint MSE + smooth_lddt_weight * endpoint lDDT loss.
-All coordinates are nm. MSE is normalized by 3 * number of observed residues.
+BM = coordinate_mse_weight * (transport MSE + aligned endpoint MSE) + weighted lDDT.
+All coordinates are Å; raw MSE is Å². MSE is normalized by 3 * number of observed residues.
 """
 
 import math
@@ -14,20 +14,24 @@ from src.losses.geometry import rigid_align
 
 
 class StructureLoss:
-    def __init__(self, rigid_alignment=True, smooth_lddt_weight=1., lddt_cutoff_nm=1.5,
-                 lddt_temperature_nm=.1, bm_transport_weight=1., bm_endpoint_weight=1.,
-                 bm_normalize_transport=False, bm_transport_epsilon=.01, bm_balance_gradients=False):
+    def __init__(self, rigid_alignment=True, smooth_lddt_weight=1., lddt_cutoff_angstrom=15.0,
+                 lddt_temperature_angstrom=1.0, bm_transport_weight=1., bm_endpoint_weight=1.,
+                 bm_normalize_transport=False, bm_transport_epsilon_angstrom2=1.0, bm_balance_gradients=False,
+                 coordinate_mse_weight=.01):
         if not math.isfinite(smooth_lddt_weight) or smooth_lddt_weight < 0:
             raise ValueError('smooth_lddt_weight must be finite and nonnegative')
-        if min(lddt_cutoff_nm, lddt_temperature_nm) <= 0:
+        if min(lddt_cutoff_angstrom, lddt_temperature_angstrom) <= 0:
             raise ValueError('lDDT cutoff and temperature must be positive')
+        if not math.isfinite(coordinate_mse_weight) or coordinate_mse_weight <= 0:
+            raise ValueError("coordinate_mse_weight must be finite and positive (Å^-2)")
+        self.coordinate_mse_weight = coordinate_mse_weight
         self.rigid_alignment = rigid_alignment
         self.smooth_lddt_weight = smooth_lddt_weight
-        self.lddt_cutoff_nm, self.lddt_temperature_nm = lddt_cutoff_nm, lddt_temperature_nm
-        if any(not math.isfinite(w) or w <= 0 for w in (bm_transport_weight, bm_endpoint_weight, bm_transport_epsilon)):
+        self.lddt_cutoff_angstrom, self.lddt_temperature_angstrom = lddt_cutoff_angstrom, lddt_temperature_angstrom
+        if any(not math.isfinite(w) or w <= 0 for w in (bm_transport_weight, bm_endpoint_weight, bm_transport_epsilon_angstrom2)):
             raise ValueError('BM weights and transport epsilon must be finite and positive')
         self.bm_transport_weight, self.bm_endpoint_weight = bm_transport_weight, bm_endpoint_weight
-        self.bm_normalize_transport, self.bm_transport_epsilon = bm_normalize_transport, bm_transport_epsilon
+        self.bm_normalize_transport, self.bm_transport_epsilon_angstrom2 = bm_normalize_transport, bm_transport_epsilon_angstrom2
         self.bm_balance_gradients = bm_balance_gradients
 
     def coordinate_error(self, prediction, label, mask):
@@ -38,7 +42,7 @@ class StructureLoss:
         """Per-example AF3-style soft distance preservation; exclude self/padding.
 
         1 - mean_pairs mean_thresholds sigmoid((threshold - |d_pred-d_gt|)/tau),
-        thresholds=(0.05,0.10,0.20,0.40) nm, d_gt < 1.5 nm. A crop with no valid
+        thresholds=(0.5,1.0,2.0,4.0) Å, d_gt < 15 Å. A crop with no valid
         pairs contributes zero. As with the plain sigmoid form, perfect geometry
         has a nonzero constant floor; this is a loss, not a calibrated lDDT score.
         """
@@ -47,10 +51,10 @@ class StructureLoss:
         reference = torch.cdist(label, label)
         valid = mask[:, :, None] & mask[:, None, :]
         valid = valid & ~torch.eye(mask.shape[-1], dtype=torch.bool, device=mask.device)[None]
-        valid = valid & (reference < self.lddt_cutoff_nm)
+        valid = valid & (reference < self.lddt_cutoff_angstrom)
         difference = (distance - reference).abs()
-        thresholds = difference.new_tensor([.05, .1, .2, .4])
-        score = ((thresholds - difference[..., None]) / self.lddt_temperature_nm).sigmoid().mean(-1)
+        thresholds = difference.new_tensor([.5, 1., 2., 4.])
+        score = ((thresholds - difference[..., None]) / self.lddt_temperature_angstrom).sigmoid().mean(-1)
         count = valid.sum((-1, -2))
         loss = ((1 - score) * valid).sum((-1, -2)) / count.clamp_min(1)
         return loss
@@ -75,7 +79,8 @@ class StructureLoss:
         gradients = []
         for error, features, factor in zip(
                 (transport_error, endpoint_error), head_features.chunk(2, 0),
-                (normalization * self.bm_transport_weight, torch.ones_like(normalization) * self.bm_endpoint_weight)):
+                (normalization * self.bm_transport_weight * (1. if self.bm_normalize_transport else self.coordinate_mse_weight),
+                 torch.ones_like(normalization) * self.bm_endpoint_weight * self.coordinate_mse_weight)):
             grad = error.float() * mask[..., None] * (sample_scale * factor)[:, None, None]
             grad = center(grad, mask) * output_scale
             gradient = torch.einsum('bnc,bnd->cd', grad, features.float())
@@ -95,7 +100,7 @@ class StructureLoss:
         stopped_target = stopped_target.detach()
         endpoint_target = rigid_align(clean, endpoint_prediction, mask) if self.rigid_alignment else clean.detach()
         transport_mse = masked_mse(transport_prediction, stopped_target, mask)
-        normalization = (transport_mse.detach() + self.bm_transport_epsilon).reciprocal() if self.bm_normalize_transport else torch.ones_like(transport_mse)
+        normalization = (transport_mse.detach() + self.bm_transport_epsilon_angstrom2).reciprocal() if self.bm_normalize_transport else torch.ones_like(transport_mse)
         transport_raw = weighted_mean(transport_mse, weights)
         transport = weighted_mean(transport_mse * normalization, weights)
         endpoint = weighted_mean(masked_mse(endpoint_prediction, endpoint_target, mask), weights)
@@ -110,8 +115,9 @@ class StructureLoss:
                                           mask, weights, normalization, head_features, output_scale, synchronize_balance)
             terms.update(bm_transport_gradient_norm=norms[0], bm_endpoint_gradient_norm=norms[1],
                          bm_transport_balance=factors[0], bm_endpoint_balance=factors[1])
-        total = (factors[0] * self.bm_transport_weight * transport
-                 + factors[1] * self.bm_endpoint_weight * endpoint + self.smooth_lddt_weight * smooth)
+        transport_scale = 1. if self.bm_normalize_transport else self.coordinate_mse_weight
+        total = (factors[0] * self.bm_transport_weight * transport_scale * transport
+                 + factors[1] * self.bm_endpoint_weight * self.coordinate_mse_weight * endpoint + self.smooth_lddt_weight * smooth)
         return total, terms
 
     def flow_matching(self, raw_prediction, prediction_type, xt, noise, clean, time, mask, weights=None):
@@ -122,5 +128,5 @@ class StructureLoss:
             mse = self.coordinate_error(estimate, clean, mask) / ((1 - time).square() + 1e-5)
         flow = weighted_mean(mse, weights)
         smooth = weighted_mean(self.smooth_lddt(estimate, clean, mask), weights) if self.smooth_lddt_weight else flow * 0
-        return flow + self.smooth_lddt_weight * smooth, {
+        return self.coordinate_mse_weight * flow + self.smooth_lddt_weight * smooth, {
             'fm_time_weighted_mse': flow.detach(), 'endpoint_smooth_lddt': smooth.detach()}

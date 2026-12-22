@@ -10,6 +10,7 @@ import importlib
 import importlib.util
 import math
 import re
+import warnings
 
 import torch
 from torch.nn import functional as F
@@ -18,6 +19,7 @@ _BACKENDS = {'auto', 'explicit', 'sdpa', 'flex'}
 _EXACT = ContextVar('surpass_exact_attention', default=False)
 _FLEX = None
 _FLEX_OPTIONS = None
+_FLEX_RESOURCE_FAILURES = {}
 
 
 def validate_backend(backend):
@@ -110,6 +112,35 @@ def _get_flex_attention():
     return _FLEX
 
 
+def _flex_resource_key(query):
+    # A failed tile configuration need not be retried in every encoder/decoder
+    # block. Retain SDPA for this device, dtype, head layout and grad mode even
+    # when subsequent calls have a different batch or sequence length.
+    return (query.device, query.dtype, query.shape[1], query.shape[-1], torch.is_grad_enabled())
+
+
+def _is_flex_resource_error(error):
+    # Inductor wraps Triton's resource errors. Match their specific diagnostic,
+    # not a generic compiler error or CUDA allocator exhaustion: those must
+    # propagate, including to the batch planner's CUDA-OOM handler.
+    if isinstance(error, torch.cuda.OutOfMemoryError):
+        return False
+    message = str(error).lower()
+    return 'out of resource' in message and ('hardware limit' in message or 'shared memory' in message)
+
+
+def flex_resource_fallbacks():
+    """JSON-compatible diagnostics for the training-capacity report."""
+    return [{'device': str(device), 'dtype': str(dtype), 'heads': heads, 'head_dimension': dimension,
+             'grad_enabled': grad, 'reason': reason}
+            for (device, dtype, heads, dimension, grad), reason in _FLEX_RESOURCE_FAILURES.items()]
+
+
+def _sdpa_attention(query, key, value, bias, selection):
+    mask = bias.float().masked_fill(~selection[:, None], -float('inf'))
+    return F.scaled_dot_product_attention(query, key, value, attn_mask=mask, dropout_p=0.)
+
+
 def attention(query, key, value, bias, selection, backend='auto'):
     """[B,H,N,D] Q/K/V, broadcastable [B,H,N,N] bias, [B,N,N] True=allowed.
 
@@ -119,11 +150,20 @@ def attention(query, key, value, bias, selection, backend='auto'):
     selected = resolve_backend(backend, query)
     if selected == 'explicit':
         return explicit_attention(query, key, value, bias, selection)
-    if selected == 'sdpa':
-        mask = bias.float().masked_fill(~selection[:, None], -float('inf'))
-        return F.scaled_dot_product_attention(query, key, value, attn_mask=mask, dropout_p=0.)
+    resource_key = _flex_resource_key(query)
+    if selected == 'sdpa' or (backend == 'auto' and resource_key in _FLEX_RESOURCE_FAILURES):
+        return _sdpa_attention(query, key, value, bias, selection)
     row_has_keys = selection.any(-1)
     expanded_bias = bias.expand(query.shape[0], query.shape[1], query.shape[-2], key.shape[-2])
-    output = _get_flex_attention()(query.contiguous(), key.contiguous(), value.contiguous(),
-                                   expanded_bias, selection, row_has_keys)
+    try:
+        output = _get_flex_attention()(query.contiguous(), key.contiguous(), value.contiguous(),
+                                       expanded_bias, selection, row_has_keys)
+    except Exception as error:
+        if backend != 'auto' or not _is_flex_resource_error(error):
+            raise
+        _FLEX_RESOURCE_FAILURES[resource_key] = str(error).splitlines()[0]
+        warnings.warn(f'FlexAttention exceeded kernel resources on {query.device}; auto is using SDPA '
+                      'for this dtype/head layout and grad mode. Set model.attention_backend=sdpa '
+                      'to skip Flex compilation.', RuntimeWarning, stacklevel=2)
+        return _sdpa_attention(query, key, value, bias, selection)
     return output * row_has_keys[:, None, :, None]

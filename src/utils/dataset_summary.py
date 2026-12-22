@@ -83,6 +83,13 @@ def summarize_dataset(dataset, crop_size):
 
 def build_dataset_summary(config, train, validation, embedding, world_size, loader):
     accumulate = config.train.accumulate_grad_batches
+    sampler = loader.sampler
+    sampling = {'configured': config.data.get('sampling', 'auto'), 'sampler': type(sampler).__name__,
+                'samples_per_rank': len(sampler)}
+    if hasattr(sampler, 'num_clusters'):
+        sampling.update(clusters=sampler.num_clusters,
+                        draws_per_epoch=sampler.size * world_size,
+                        source_balanced=sampler.weights is not None)
     return {'train': summarize_dataset(train, config.data.crop_size),
             'validation': summarize_dataset(validation, config.data.crop_size),
             'crop': {'residues': config.data.crop_size, 'spatial_probability': config.data.spatial_probability,
@@ -96,6 +103,7 @@ def build_dataset_summary(config, train, validation, embedding, world_size, load
                          'train_batches_per_rank': len(loader),
                          'optimizer_steps_per_epoch': math.ceil(len(loader) / accumulate)},
             'source_sampling_weights': dict(config.data.get('source_weights', {})),
+            'sampling': sampling,
             'statistics_scope': 'Full dataset records before cropping or distributed/source sampling; '
                                 'chain instances include assembly copies and repeated conformers. '
                                 'Length statistics use available manifest/FASTA metadata.'}
@@ -121,6 +129,11 @@ def print_dataset_summary(summary):
         print(f"    above crop budget: {stats['coordinate_targets_above_crop_budget']:,}; "
               f"sources={stats['source_kinds']}; caches={stats['cache_formats']}", flush=True)
     crop, batching, embedding = summary['crop'], summary['batching'], summary['embedding']
+    sampling = summary.get('sampling', {})
+    if 'clusters' in sampling:
+        print(f"  sampling: {sampling['clusters']:,} chain clusters; "
+              f"{sampling['draws_per_epoch']:,} structure draws/epoch; "
+              f"source balancing={sampling['source_balanced']}", flush=True)
     print(f"  crop: {crop['residues']} residues; spatial probability={crop['spatial_probability']}; "
           f"center jitter={crop['center_jitter']}", flush=True)
     if embedding['enabled']:
