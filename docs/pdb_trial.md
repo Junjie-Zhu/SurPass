@@ -98,7 +98,7 @@ FASTA or the training manifest.
 `prepared/rejected.jsonl` records expected size exclusions and chain/model
 rejections; `errors.jsonl` records parsing failures. `preparation_summary.json`
 records counts and the limits used. Cache recipes include the filters, so changes
-rebuild old caches. A changed manifest invalidates old train/validation splits;
+rebuild old caches. A changed manifest invalidates old train/validation/test splits;
 rerun `split`. If all targets are discarded, manifest/FASTA are cleared and
 preparation stops, preventing an old dataset from being reused accidentally.
 
@@ -292,12 +292,14 @@ covering every hash in `sequences.fasta` and skips running MMseqs2.
 The split joins all chain clusters occurring in each multimer, all same-source
 conformers and all recognized records of one PDB entry. Every resulting connected
 group stays in one split, so a partner chain cannot leak through a different
-complex. At least five validation records are required in this pipeline; connected
-groups can force a larger validation set or prevent a split. Sequence search is
+complex. The wrapper targets 2% validation (minimum five records) and
+2% test (override with `TEST_FRACTION`). Whole groups can change these fractions
+or prevent a split. Use `prepared/test.fasta` for inference after model selection.
+Train afresh after splitting to avoid testing on previously seen examples. Sequence search is
 heuristic, so separation of these clusters is not an exhaustive all-pairs identity
 guarantee. No annotation sources are used in this trial.
 
-Outputs include `train.jsonl`, `val.jsonl`, `sequences.fasta`, `sequence_clusters.tsv`,
+Outputs include `train.jsonl`, `val.jsonl`, `test.jsonl`, `test.fasta`, `sequences.fasta`, `sequence_clusters.tsv`,
 `sequence_clustering.json` (input digest and parameters), `split_summary.json`, and
 `chain_map.jsonl`. Each chain-map row links a sequence hash and cluster representative
 to its chain index, PDB ID, full structure record and split. Standard PDB mirror
@@ -327,6 +329,14 @@ retained residue/chain, disable the crop:
 ```bash
 bash scripts/run_pdb_trial.sh train data.crop_size=0
 ```
+
+The current crop policy is `interface_sequential_v2`; see
+[the crop and preview specification](cropping.md). Spatial crops prefer a
+deterministic interface center, while sequential crops stop before adding a
+fragment shorter than the configured remainder threshold. Variable-length crops
+are padded by the batch collator. Validation loss uses these same deterministic
+training-style crops; validation **generation** instead selects complete chains
+under the separate `train.validation_max_residues` budget.
 
 ## Coordinate augmentation and alignment
 
@@ -379,7 +389,8 @@ Let `x` be the centered, augmented label, `z` centered Gaussian noise,
 
 Only `gamma` enters the network, held fixed through the coordinate JVP; `t` and
 `s` select the inputs. The logit-normal branch can exceed `gamma`; do not clip it
-to the late-uniform interval. Inference still uses `read_anchor=0.9` and one call.
+to the late-uniform interval. Inference defaults to `read_anchor=0.9` and one call.
+Experimental `steps=2` or `steps=4` repeats the map at that fixed anchor.
 
 \[
 y_t=\operatorname{sg}\left[T(I_t;\gamma)+J_T(I_t;\gamma)(x-z)\right],
@@ -410,19 +421,40 @@ An example without valid pairs contributes zero. The plain sigmoid form has a
 constant loss floor of about 0.196 even for perfect geometry; it is not a hard
 lDDT score or a confidence label. Alignment is unnecessary for this distance term.
 
-`losses.coordinate_mse_weight=0.01` Å⁻² preserves the previous numerical
-MSE/lDDT balance and gradient scale while reporting raw MSE in Å².
-**The first trial uses exactly**
+### Coordinate scale and local backbone supervision
+
+The default BM objective with raw transport and no gradient balancing is
 
 \[
-\boxed{L=0.01(L_{\mathrm{transport}}+L_{\mathrm{endpoint}})+L_{\mathrm{smooth}}.}
+L=0.01(L_{\mathrm{transport}}+L_{\mathrm{endpoint}})+L_{\mathrm{smooth}}
++0.1 L_{\mathrm{bond}}+0.2 L_{\mathrm{chirality}}.
 \]
 
-The three named term weights remain 1, with the explicit 0.01 Å⁻² coordinate
-conversion coefficient and no residual normalization or gradient balancing. There is no bond/
-contact classification, PPI, IDR, interface or confidence loss. Set
-`losses.smooth_lddt_weight=0` for a BM-MSE ablation. Structural reliability weights
-remain available for mixed datasets; ordinary PDB records have unit weight.
+`losses.coordinate_mse_weight=0.01` Å⁻² preserves the earlier nm-scale
+objective because squaring a distance in Å gives 100 times the value in nm.
+A raw per-coordinate MSE of 25 Å² therefore contributes 0.25 before any
+additional weights. This scalar does not rescale coordinates or change the
+reported MSE. It applies to endpoint MSE, raw transport MSE and the FM MSE.
+Normalized BM transport bypasses it. The model's 16 Å input/output scale is
+independent. BM gradient balancing uses the already scaled MSE gradients.
+
+Both methods supervise local geometry on their predicted clean coordinates.
+BM uses the boundary prediction only, outside the transport JVP. FM uses the
+reconstructed endpoint, without additional time weighting for local terms.
+
+- `losses.bond_weight=0.1` Å⁻¹ multiplies smooth L1 error (β = 0.5 Å)
+  between predicted and observed adjacent Cα distances.
+- `losses.chirality_weight=0.2` multiplies the mean squared difference in
+  signed triple products `(u × v) · w` of three successive normalized Cα
+  displacements. The denominator for each vector is floored at 0.5 Å for
+  stability. Proper rotations preserve this value and reflections reverse it.
+
+Each loss averages over valid windows within a structure, then across structures
+using reliability weights. Chain boundaries, residue or sequence gaps, missing
+observations and padding interrupt windows. Structures without eligible windows
+are excluded from that term. Empty batches of windows contribute zero.
+Both weights are initial choices for a new run. Set both to zero to recover
+the previous objective. Also set `losses.smooth_lddt_weight=0` for MSE alone.
 
 ### What transport training does
 
@@ -493,39 +525,49 @@ factor 1. This is Algorithm 2's immediate scale-up rule, without the additional
 EMA smoothing used in some experiment-specific recipes. Head gradients are
 computed analytically, including output scaling/masking/centering. Distributed
 structure training averages these gradients across ranks before taking norms;
-validation computes local norms without collectives. Smooth lDDT stays outside
-this two-term balance and keeps its separate coefficient. No balancer history
+validation computes local norms without collectives. Smooth lDDT and local losses stay outside
+this two-term balance and keep separate coefficients. No balancer history
 needs checkpointing. `bm_transport_weight` and `bm_endpoint_weight` also allow
 explicit fixed coefficients, both default 1; do not assume an image-specific
 factor such as 2000 transfers to protein coordinates.
 
 FM reconstructs `x_hat = I_t + (1-t) v_theta` for velocity prediction, and uses
-aligned coordinate MSE divided by `(1-t)^2 + 1e-5`, plus the same smooth term.
+aligned coordinate MSE divided by `(1-t)^2 + 1e-5`, plus the same smooth and local terms.
 It is a control; BM remains the default.
 
 Loss code is separated into `src/losses/coordinates.py`, `geometry.py`,
-`structure.py`, and opt-in `annotations.py`. BM's interpolants/JVP construction
+`structure.py`, `backbone.py`, and opt-in `annotations.py`. BM's interpolants/JVP construction
 remain in `src/generative/beckmann.py`. Progress and `metrics.jsonl` report the
-three BM terms independently as `bm_transport_mse`, `bm_endpoint_aligned_mse`,
-and `endpoint_smooth_lddt`.
+original BM terms independently as `bm_transport_mse`, `bm_endpoint_aligned_mse`,
+and `endpoint_smooth_lddt`. When either local weight is positive, the raw
+`endpoint_bond` and `endpoint_chirality` terms are also logged.
 When enabled, normalization and balance factors/norms are logged separately.
 
 ## Checkpoints and structure pairs
 
 Each checkpoint round (default every epoch, and always the final epoch) writes:
 
-- `last.pt` and `epoch_NNNN.pt`, containing online/EMA weights and resume state.
+- `last.pt` contains online/EMA weights and the full resume state.
+- `epoch_NNNN.pt` contains EMA weights and inference metadata only.
 - `validation_samples/epoch_NNNN/01_gt.cif` and `01_pred.cif`, through pair 05.
-- `samples.json`, with source IDs, crop index mappings, fixed seeds and geometry diagnostics.
+- `samples.json`, with source IDs, full-chain selection mappings, observed-reference
+  masks, fixed seeds and geometry diagnostics.
+- `selection.json`, recording the preview residue budget and skipped candidates.
 
 The generated structures start from Gaussian noise using only sequence features;
 GT coordinates are never passed to the sampler. EMA predictions are rigidly
 aligned to GT only for display. Chain identities and sequence gaps are preserved
 in mmCIF, including complexes exceeding PDB's 62-chain format limit. The same
-validation examples and sampling seeds are used at each round; preview generation
-restores training RNG state. A custom validation set smaller than five exports
-all available examples without duplicating them; the supplied pipeline enforces
-at least five.
+eligible validation examples and sampling seeds are used at each round; preview
+generation restores training RNG state. Complete sequences are generated,
+including unresolved positions; GT exports and reference metrics use only the
+observed-coordinate mask. The full assembly is retained if its sequence lengths
+fit `train.validation_max_residues` (default 512). Otherwise the preview selects
+whole chains, preferring nearby ones without requiring contact. A chain is never
+truncated to fill this budget. Candidates with no fitting complete chain are
+skipped, and later validation records are considered. Fewer than five pairs can
+therefore be saved when fewer eligible records exist; `selection.json` explains
+the selection.
 
 At startup, rank 0 prints train/validation dataset statistics and saves
 `dataset_summary.json`: structure/sequence-only/coordinate-target counts,

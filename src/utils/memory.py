@@ -62,6 +62,7 @@ def estimate_memory(config, memory_gb=40., utilization=.85, activation_factor=1.
     limit = memory_gb * 10**9 * utilization
     maximum = max(0, math.floor((limit - fixed) / per_sample))
     return {'kind': 'estimate_not_cuda_measurement', 'parameters': parameters, 'memory_budget_gb': memory_gb,
+            'validation_generation_max_residues': config.train.get('validation_max_residues', 512),
             'budget_utilization': utilization, 'crop_residues': config.data.crop_size,
             'method': config.generative.name, 'prediction_batch_multiplier': 2 if paired else 1,
             'fixed_bytes': fixed, 'saved_activation_bytes_per_sample': activations,

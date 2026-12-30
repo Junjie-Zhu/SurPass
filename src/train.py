@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader, Subset
 from tqdm.auto import tqdm
 
 from src.data.collate import collate_samples
+from src.data.cropping import CROP_POLICY
 from src.data.mixed import MixedDataset
 from src.data.dataset import StructureDataset
 from src.data.validation import check_disjoint
@@ -44,7 +45,10 @@ def make_dataset(config, manifest, augment):
     additional = [config.data.get('ddi_manifest'), config.data.get('sequence_manifest')] if augment else []
     kwargs = dict(embedding_dir=config.data.embedding_dir, plm_dim=config.model.plm_dim,
                   crop_size=config.data.crop_size, spatial_probability=config.data.spatial_probability,
-                  center_jitter=config.data.center_jitter, augment=augment, seed=config.seed)
+                  center_jitter=config.data.center_jitter, augment=augment, seed=config.seed,
+                  crop_policy=config.data.get('crop_policy', 'legacy'),
+                  sequential_min_residues=config.data.get('sequential_min_residues', 32),
+                  interface_cutoff_angstrom=config.data.get('interface_cutoff_angstrom', 8.0))
     mode = config.data.get('dataset', 'mixed')
     if mode not in {'structure', 'mixed'}:
         raise ValueError('data.dataset must be structure or mixed')
@@ -67,6 +71,8 @@ def _check_resume(config, saved):
     saved = {**saved, 'model': {**saved['model'], 'attention_backend': saved['model'].get('attention_backend', 'auto')}}
     for recipe in (config, saved):
         recipe['model'].setdefault('coordinate_scale_angstrom', 16.0)
+        # Older recipes implicitly disabled local backbone supervision.
+        recipe['losses'] = {'bond_weight': 0., 'chirality_weight': 0., **recipe.get('losses', {})}
         if recipe['generative']['name'] == 'beckmann':
             # Missing in older recipes means the same raw-transport baseline.
             recipe['generative'] = {**recipe['generative']}
@@ -95,6 +101,8 @@ def _run(config, tracker):
         print("Beckmann training uses float32 for the JVP and stopped targets.", flush=True)
     if config.get('coordinate_units') != 'angstrom':
         raise ValueError('coordinate_units must be angstrom')
+    if config.data.get('crop_policy') != CROP_POLICY:
+        raise ValueError(f'This recipe predates the new crops; start a fresh run with data.crop_policy={CROP_POLICY}')
     output = prepare_output_dir(config, rank, world_size)
     plm_recipe = embedding_recipe(config.data.embedding_dir, config.data.get('embedding_backend', 'e1')) if config.model.plm_dim else None
     train_dataset = make_dataset(config, config.data.train_manifest, augment=True)
@@ -142,6 +150,8 @@ def _run(config, tracker):
         checkpoint = torch.load(config.resume, map_location="cpu", weights_only=False)
         if checkpoint.get("format") != "surpass_ca_v3":
             raise ValueError("Expected an angstrom SurPass v3 checkpoint; legacy nm checkpoints require their original code")
+        if "optimizer" not in checkpoint:
+            raise ValueError("Inference-only checkpoint. Resume training from last.pt")
         _check_resume(resolved, checkpoint["config"])
         if checkpoint.get('embedding_recipe') != plm_recipe:
             raise ValueError('Resume requires the original embedding recipe')
@@ -258,7 +268,8 @@ def _run(config, tracker):
         if rank == 0 and checkpoint_round:
             pairs = save_validation_samples(ema.model, method, val_dataset, output, epoch + 1, device,
                                              count=config.train.get('validation_samples', 5),
-                                             steps=config.train.get('validation_sample_steps'), seed=config.seed)
+                                             steps=config.train.get('validation_sample_steps'), seed=config.seed,
+                                             max_residues=config.train.get('validation_max_residues', 512))
             print(f'Saved {len(pairs)} validation GT/generated pairs for epoch {epoch + 1}', flush=True)
         local_state = rng_state()
         states = [None] * world_size
@@ -287,7 +298,9 @@ def _run(config, tracker):
                            "rng_states": states, "supervision": supervision, 'embedding_recipe': plm_recipe,
                            'wandb_run_id': tracker.run_id or saved_wandb_id}
                 atomic_save(payload, output / "last.pt")
-                atomic_save(payload, output / f"epoch_{epoch + 1:04d}.pt")
+                snapshot = {key: payload[key] for key in (
+                    "format", "config", "ema", "epoch", "global_step", "supervision", "embedding_recipe")}
+                atomic_save(snapshot, output / f"epoch_{epoch + 1:04d}.pt")
         if world_size > 1:
             dist.barrier()
 

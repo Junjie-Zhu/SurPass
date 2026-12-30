@@ -52,12 +52,14 @@ def centered_random_rotation(coords, generator=None):
 
 
 @torch.no_grad()
-def rigid_align(mobile, target, mask):
+def rigid_align(mobile, target, mask, *, output_mask=None):
     """Align mobile to target using one det(R)=+1 transform per complex.
 
     Stop the fit, including the target, so no SVD/JVP/higher-order gradients are
     introduced. Gradients of a prediction-vs-aligned-label loss flow to prediction.
     Rank-deficient/short crops are valid: SVD is only used without differentiation.
+    output_mask optionally retains unresolved generated positions while fitting
+    only observed reference atoms. By default the fit mask also masks the output.
     """
     mobile, target = mobile.detach().float(), target.detach().float()
     weight = mask[..., None].float()
@@ -72,4 +74,5 @@ def rigid_align(mobile, target, mask):
         correction = torch.ones((*det.shape, 3), device=mobile.device)
         correction[..., -1] = torch.where(det < 0, -1., 1.)
         rotation = (u * correction[..., None, :]) @ vh
-        return ((mobile - mean_m) @ rotation + mean_t) * weight
+        output_weight = weight if output_mask is None else output_mask[..., None].float()
+        return ((mobile - mean_m) @ rotation + mean_t) * output_weight

@@ -203,7 +203,7 @@ def main(argv=None):
     (output / "errors.jsonl").write_text("".join(json.dumps(e) + "\n" for e in errors))
     manifest_text = ''.join(json.dumps(r) + '\n' for r in records)
     if not previous_manifest.exists() or previous_manifest.read_text() != manifest_text:
-        for filename in ('train.jsonl', 'val.jsonl', 'split_summary.json'):
+        for filename in ('train.jsonl', 'val.jsonl', 'test.jsonl', 'test.fasta', 'chain_map.jsonl', 'split_summary.json'):
             (output / filename).unlink(missing_ok=True)
     (output / "manifest.jsonl.tmp").write_text(manifest_text)
     (output / "manifest.jsonl.tmp").replace(output / "manifest.jsonl")

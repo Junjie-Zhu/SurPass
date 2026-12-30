@@ -48,31 +48,33 @@ def test_multimers_join_all_chain_clusters_and_pdb_assemblies(tmp_path):
             dict(id='assembly', source='other/1ABC.pdb', sequences=[sequences[5]]),
             dict(id='independent', sequences=[sequences[6]]),
             dict(id='independent2', sequences=[sequences[7]])]
-    train, val, groups = split_records(rows, tmp_path, .25, clusters=clusters)
+    train, val, test, groups = split_records(rows, tmp_path, .25, clusters=clusters)
     assert groups == 3
-    assignments = {r['id']: side for side, part in [('train', train), ('val', val)] for r in part}
+    assignments = {r['id']: side for side, part in [('train', train), ('val', val), ('test', test)] for r in part}
     assert len({assignments[key] for key in ['ab', 'bc', 'a', 'assembly']}) == 1
     assert not {c for r in train for c in r['chain_clusters']} & {c for r in val for c in r['chain_clusters']}
-    assert next(r for r in train + val if r['id'] == 'assembly')['pdb_id'] == '1abc'
+    assert next(r for r in train + val + test if r['id'] == 'assembly')['pdb_id'] == '1abc'
 
 
 def test_external_table_exports_chain_mapping_and_preserves_structures(tmp_path):
-    a, b, c = map(sequence_key, ['ACDE', 'ACDF', 'GHIK'])
+    a, b, c, d = map(sequence_key, ['ACDE', 'ACDF', 'GHIK', 'LMNP'])
     rows = [dict(id='multi', sequences=['ACDE', 'ACDE'], source='1abc.cif'),
             dict(id='homolog', sequences=['ACDF'], source='2bcd.cif'),
-            dict(id='independent', sequences=['GHIK'], source='3cde.cif')]
+            dict(id='independent', sequences=['GHIK'], source='3cde.cif'), dict(id='extra', sequences=['LMNP'])]
     path = manifest(tmp_path, rows)
     table = tmp_path / 'clusters.tsv'
-    table.write_text(f'{a}\t{a}\n{a}\t{b}\n{c}\t{c}\n')
+    table.write_text(f'{a}\t{a}\n{a}\t{b}\n{c}\t{c}\n{d}\t{d}\n')
     output = tmp_path / 'split'
     split(['--manifest', str(path), '--clusters', str(table), '--output', str(output)])
     train = [json.loads(s) for s in (output / 'train.jsonl').read_text().splitlines()]
     val = [json.loads(s) for s in (output / 'val.jsonl').read_text().splitlines()]
-    assert len(train + val) == 3  # Keep conformations/assemblies for within-cluster draws.
-    assert next(r for r in train + val if r['id'] == 'multi')['chain_clusters'] == [a, a]
-    assert (output / 'sequences.fasta').read_text().count('>') == 3
+    test = [json.loads(s) for s in (output / 'test.jsonl').read_text().splitlines()]
+    assert len(train + val + test) == 4  # Keep conformations/assemblies for within-cluster draws.
+    assert next(r for r in train + val + test if r['id'] == 'multi')['chain_clusters'] == [a, a]
+    assert (output / 'sequences.fasta').read_text().count('>') == 4
     mapping = [json.loads(s) for s in (output / 'chain_map.jsonl').read_text().splitlines()]
-    assert len(mapping) == 4
+    assert len(mapping) == 5
+    assert {r['split'] for r in mapping} == {'train', 'val', 'test'}
     assert {r['chain_index'] for r in mapping if r['structure_id'] == 'multi'} == {0, 1}
     assert all(r['pdb_id'] == '1abc' for r in mapping if r['structure_id'] == 'multi')
     check_disjoint(StructureDataset(output / 'train.jsonl'), StructureDataset(output / 'val.jsonl'))
@@ -80,7 +82,7 @@ def test_external_table_exports_chain_mapping_and_preserves_structures(tmp_path)
 
 def test_identity_split_runs_mmseqs_on_unique_single_chains(tmp_path, monkeypatch):
     rows = [dict(id='a', sequences=['ACDE', 'ACDE']), dict(id='b', sequences=['ACDF']),
-            dict(id='c', sequences=['GHIK'])]
+            dict(id='c', sequences=['GHIK']), dict(id='d', sequences=['LMNP'])]
     path = manifest(tmp_path, rows)
     calls = []
 
@@ -88,9 +90,9 @@ def test_identity_split_runs_mmseqs_on_unique_single_chains(tmp_path, monkeypatc
         calls.append(command)
         assert check
         fasta = Path(command[2]).read_text()
-        assert fasta.count('>') == 3 and ':' not in fasta
-        a, b, c = map(sequence_key, ['ACDE', 'ACDF', 'GHIK'])
-        Path(command[3] + '_cluster.tsv').write_text(f'{a}\t{a}\n{a}\t{b}\n{c}\t{c}\n')
+        assert fasta.count('>') == 4 and ':' not in fasta
+        a, b, c, d = map(sequence_key, ['ACDE', 'ACDF', 'GHIK', 'LMNP'])
+        Path(command[3] + '_cluster.tsv').write_text(f'{a}\t{a}\n{a}\t{b}\n{c}\t{c}\n{d}\t{d}\n')
 
     monkeypatch.setattr('scripts.split_dataset.subprocess.run', run)
     split(['--manifest', str(path), '--sequence-identity', '.3', '--coverage', '.8', '--threads', '2'])
@@ -101,7 +103,7 @@ def test_identity_split_runs_mmseqs_on_unique_single_chains(tmp_path, monkeypatc
         assert command[command.index(flag) + 1] == value
     summary = json.loads((tmp_path / 'split_summary.json').read_text())
     assert summary['grouping'] == 'mmseqs_identity'
-    assert summary['train_clusters'] == summary['val_clusters'] == 1
+    assert summary['train_clusters'] == summary['val_clusters'] == summary['test_clusters'] == 1
     assert summary['clustering']['sequence_identity'] == .3
     assert summary['clustering']['coverage'] == .8
     assert (tmp_path / 'sequence_clusters.tsv').exists()

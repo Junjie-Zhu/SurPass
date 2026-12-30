@@ -25,7 +25,7 @@ def tiny_config(root, method):
 def test_prepare_train_resume_and_fasta_inference(tmp_path, method, remove_rigid):
     raw = tmp_path / "raw"
     raw.mkdir()
-    for i, sequences in enumerate([["ACDE", "FGHI"], ["KLMNP"], ["QRSTVW"], ["WYACD"]]):
+    for i, sequences in enumerate([["ACDE", "FGHI"], ["KLMNP"], ["QRSTVW"], ["WYACD"], ["AAAAA"]]):
         write_ca(raw / f"{i}.cif", sequences, np.random.default_rng(i).normal(size=(sum(map(len, sequences)), 3)) * 10)
     prepare(["--input", str(raw), "--output", str(tmp_path / "data"), "--workers", "1", "--structure-backend", "legacy", "--min-sequence-length", "1"])
     split(["--manifest", str(tmp_path / "data" / "manifest.jsonl"), "--val-fraction", "0.25"])
@@ -60,6 +60,24 @@ def test_prepare_train_resume_and_fasta_inference(tmp_path, method, remove_rigid
         f"output_dir={tmp_path}/samples", "timestamp_output=false", "device=cpu", "num_samples=3", "batch_size=2",
         f"steps={1 if method == 'beckmann' else 3}", 'write_contact_maps=true', 'attention_backend=sdpa'])
     infer(inference)
+    snapshot = tmp_path / "run" / "epoch_0002.pt"
+    slim = torch.load(snapshot, weights_only=False)
+    assert not {"model", "optimizer", "scheduler", "rng_states"} & slim.keys()
+    assert snapshot.stat().st_size < (tmp_path / "run" / "last.pt").stat().st_size / 2
+    for name in resumed["ema"]:
+        torch.testing.assert_close(slim["ema"][name], resumed["ema"][name], rtol=0, atol=0)
+    inference.checkpoint = str(snapshot)
+    inference.fasta = str(tmp_path / "data" / "test.fasta")
+    inference.output_dir = str(tmp_path / "held_out")
+    inference.steps = 4
+    infer(inference)
+    assert len(list((tmp_path / "held_out").rglob("*.cif"))) == 3
+    inference.use_ema = False
+    with pytest.raises(ValueError, match="EMA-only"):
+        infer(inference)
+    config.resume = str(snapshot)
+    with pytest.raises(ValueError, match="last.pt"):
+        train(config)
     paths = sorted((tmp_path / "samples").rglob("*.cif"))
     assert len(paths) == 6
     maps = list((tmp_path / 'samples').rglob('ensemble_contacts.npz'))

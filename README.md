@@ -29,7 +29,10 @@ and the proposed integration of sequence and structure supervision.
 ## First PDB trial (current defaults)
 
 The default recipe now uses plain BM transport MSE + whole-complex-aligned endpoint
-MSE + smooth Cα lDDT. Ordinary gated self-attention replaces the separate intra/
+MSE + smooth Cα lDDT. Both BM and FM add adjacent Cα distance and signed
+chirality losses on the predicted clean structure. See the [loss formulas](docs/pdb_trial.md#coordinate-scale-and-local-backbone-supervision).
+Set `losses.bond_weight=0 losses.chirality_weight=0` for the previous objective.
+Ordinary gated self-attention replaces the separate intra/
 inter-chain branches for this trial. Annotation/confidence losses are disabled.
 Each checkpoint round saves five fixed-seed validation GT/generated pairs and
 periodic/latest checkpoints; no loss-selected best model is written.
@@ -64,6 +67,16 @@ Use `PDB_RAW_DIR=/path/to/pdb_mirror` during preparation to reuse existing data.
 The guide covers sharding, multi-GPU training, resume, checkpoints and optional FM.
 The following sections also document the optional annotation framework; it is
 not enabled in the first PDB trial.
+
+Training crops use `data.crop_policy=interface_sequential_v2`. Spatial crops of
+interacting multimers center deterministically on the densest Cα interface site;
+sequential crops keep whole chains/contiguous segments and leave short remainders
+for batch padding (`data.sequential_min_residues=32`). Validation **generation**
+uses complete sequences/chains within `train.validation_max_residues=512`,
+independently of the 256-residue loss crops. Large assemblies can contribute a
+nearby subset of whole chains; spatial contact is a preference, not a requirement.
+See [crop and preview policies](docs/cropping.md). Start a fresh trial when moving
+from an older crop recipe; the PDB and E1 caches can be reused.
 
 ## Pretraining check on L40S
 
@@ -116,13 +129,20 @@ python -m scripts.prepare_dataset \
   --input /path/to/pdb_mirror --output data/proteins --workers 16
 
 python -m scripts.split_dataset \
-  --manifest data/proteins/manifest.jsonl --val-fraction 0.01 \
+  --manifest data/proteins/manifest.jsonl --val-fraction 0.01 --test-fraction 0.01 \
   --sequence-identity 0.3 --coverage 0.8 --threads 16
 
 python -m scripts.prepare_embeddings \
   --fasta data/proteins/sequences.fasta --output data/embeddings_e1 \
   --msa-dir /path/to/local_a3m --device cuda
 ```
+
+The splitter targets 98% train, 1% validation and 1% test by record count.
+It needs at least three independent groups. Keep `test.jsonl` for reference
+structures and use `test.fasta` for final inference. Its headers match the
+`fasta_id` in each test row. Only train and validation enter training.
+When migrating a two-way split, rerun splitting and train from scratch.
+An old model may have already seen the new test examples.
 
 Splitting streams manifests with progress bars and resolves each manifest directory
 once, avoiding per-structure symlink/metadata lookups on shared filesystems.
@@ -206,7 +226,7 @@ protein chain needs a full sequence of **20–2048 residues inclusive**, at leas
 removed; models with no usable chains are discarded. FASTA is generated only
 from retained coordinate-backed chains. `rejected.jsonl` and
 `preparation_summary.json` record filtering and limits. A changed preparation
-manifest invalidates old train/validation splits. The trial wrapper exposes
+manifest invalidates old train/validation/test splits. The trial wrapper exposes
 `MAX_ENTRY_RESIDUES`, `MAX_ENTRY_ATOMS`, `MAX_FILE_MB`, `MIN_SEQUENCE_LENGTH`, and
 `MAX_SEQUENCE_LENGTH` for explicit overrides.
 
@@ -299,11 +319,11 @@ python -m scripts.split_dataset \
   --manifest data/proteins/manifest.jsonl \
   --additional-manifest /chosen/ddi_manifest.jsonl \
   --additional-manifest /chosen/sequence_manifest.jsonl \
-  --output data/joint --val-fraction 0.01 \
+  --output data/joint --val-fraction 0.01 --test-fraction 0.01 \
   --sequence-identity 0.3 --coverage 0.8
 ```
 
-This produces combined `train.jsonl`, `val.jsonl`, an exactly deduplicated
+This produces combined `train.jsonl`, `val.jsonl`, `test.jsonl`, `test.fasta`, an exactly deduplicated
 single-chain `sequences.fasta`, and `chain_map.jsonl` linking chain sequence hashes
 and cluster representatives to PDB entries, full structure records and splits.
 Train on the combined files with additional source settings left null to avoid
@@ -318,8 +338,8 @@ sequences only and does not provide homology separation.
 
 Every multimer connects all of its chain clusters. These connected groups, all
 conformers of a source, and all recognized copies/assemblies of one PDB entry
-stay entirely in one split. Large connected groups can constrain the validation
-fraction or make a split impossible. Training checks exact sequence, annotated
+stay entirely in one split. Large connected groups can constrain the validation and test
+fractions or make a split impossible. Training checks exact sequence, annotated
 cluster and PDB-entry overlap. MMseqs2 is a heuristic sequence search: these checks
 enforce separation of the supplied clusters, not an exhaustive pairwise identity
 guarantee across splits.
@@ -361,6 +381,18 @@ torchrun --standalone --nproc_per_node=4 -m src.train \
 python -m src.inference checkpoint=outputs/flow_matching_TIMESTAMP/last.pt \
   fasta=input.fasta embedding_dir=data/embeddings_e1 num_samples=20 \
   write_contact_maps=true
+```
+
+For a Beckmann checkpoint, `steps` counts total map evaluations per sample.
+The default is 1. Experimental refinement feeds the centered prediction back
+at the same read anchor without fresh noise. Compare 1, 2 and 4 passes on
+validation first (`train.validation_sample_steps=2` or `4` for training previews).
+More passes can reduce diversity or worsen geometry. For FM, `steps` still
+counts Euler integration steps.
+
+```bash
+python -m src.inference checkpoint=outputs/beckmann_TIMESTAMP/epoch_0010.pt \
+  fasta=data/proteins/test.fasta embedding_dir=data/embeddings_e1 steps=2
 ```
 
 A FASTA record is one system; use `ACDE:GHIK:LMNP` for three chains. Prepare its
@@ -437,9 +469,12 @@ Use the mask when analyzing interfaces. Samples remain in generation order;
 quality does not filter away flexible conformers. These maps describe generated
 samples, not experimental occupancies or dynamical transition rates.
 
-`last.pt`, periodic checkpoints, `config.yaml`, and `metrics.jsonl`
-contain the reproducible training state. No best checkpoint is selected from loss. Resume with `resume=.../last.pt`; the
-model/data/embedding/objective recipe and world size must remain unchanged.
+Each save replaces `last.pt` with the full training state. Resume with
+`resume=.../last.pt` and keep the model/data/embedding/objective recipe and
+world size unchanged. Numbered `epoch_NNNN.pt` snapshots contain full-precision
+EMA weights and inference metadata only. Use the default `use_ema=true` with
+these files. For online weights use `last.pt` with `use_ema=false`.
+Existing full v3 checkpoints remain usable.
 The angstrom recipe uses checkpoint format `surpass_ca_v3`. Earlier nm-based
 checkpoints need their original code; start a fresh run for this recipe. This repository does not ship newly trained weights.
 

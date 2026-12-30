@@ -7,7 +7,7 @@ device: auto
 seed: 42
 num_samples: 10
 batch_size: 4
-steps: null  # Automatic: FM 100 Euler steps; Beckmann 1 evaluation.
+steps: null  # Automatic: FM 100 Euler steps; Beckmann 1 pass (2 or 4 for experimental refinement).
 use_ema: true
 output_format: cif
 score_samples: true

@@ -96,8 +96,9 @@ def test_prepare_split_dataset_and_embeddings(tmp_path):
     split(["--manifest", str(output / "manifest.jsonl"), "--val-fraction", "0.25"])
     train = [json.loads(line) for line in (output / "train.jsonl").read_text().splitlines()]
     val = [json.loads(line) for line in (output / "val.jsonl").read_text().splitlines()]
-    assert len(train) + len(val) == 4
-    assignments = {r["source"]: label for label, rows in [("train", train), ("val", val)] for r in rows}
+    test = [json.loads(line) for line in (output / "test.jsonl").read_text().splitlines()]
+    assert len(train + val + test) == 4
+    assignments = {r["source"]: label for label, rows in [("train", train), ("val", val), ("test", test)] for r in rows}
     assert assignments["0.cif"] == assignments["1.cif"]
     dataset = StructureDataset(output / "manifest.jsonl", embeddings, plm_dim=5, crop_size=5, seed=3)
     sample = dataset[0]
@@ -115,11 +116,11 @@ def test_crops_budget_order_and_chain_segments(spatial_probability, size):
     coords = torch.randn(30, 3)
     chain_index = torch.repeat_interleave(torch.arange(3), 10)
     indices = crop_indices(coords, chain_index, size, spatial_probability, .5, torch.Generator().manual_seed(7))
-    assert len(indices) == min(size, 30)
+    expected = 10 if spatial_probability == 0 and size == 12 else min(size, 30)
+    assert len(indices) == expected
     assert indices.unique().numel() == len(indices)
     assert (indices[1:] > indices[:-1]).all()
     if spatial_probability == 0 and size >= 3:
-        assert len(chain_index[indices].unique()) == 3
         for chain in chain_index[indices].unique():
             selected = indices[chain_index[indices] == chain]
             assert (selected[1:] == selected[:-1] + 1).all()

@@ -1,6 +1,6 @@
 """Named BM/FM structure losses; paper weighting is explicitly opt-in.
 
-BM = coordinate_mse_weight * (transport MSE + aligned endpoint MSE) + weighted lDDT.
+BM = coordinate_mse_weight * (transport MSE + aligned endpoint MSE) + weighted lDDT and local geometry.
 All coordinates are Å; raw MSE is Å². MSE is normalized by 3 * number of observed residues.
 """
 
@@ -9,6 +9,7 @@ import math
 import torch
 import torch.distributed as dist
 
+from src.losses.backbone import backbone_losses
 from src.losses.coordinates import masked_mse, weighted_mean
 from src.losses.geometry import rigid_align
 
@@ -17,7 +18,12 @@ class StructureLoss:
     def __init__(self, rigid_alignment=True, smooth_lddt_weight=1., lddt_cutoff_angstrom=15.0,
                  lddt_temperature_angstrom=1.0, bm_transport_weight=1., bm_endpoint_weight=1.,
                  bm_normalize_transport=False, bm_transport_epsilon_angstrom2=1.0, bm_balance_gradients=False,
-                 coordinate_mse_weight=.01):
+                 coordinate_mse_weight=.01, bond_weight=0., chirality_weight=0.):
+        for name, value in (('bond_weight', bond_weight), ('chirality_weight', chirality_weight)):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f'{name} must be finite and nonnegative')
+        self.bond_weight = bond_weight
+        self.chirality_weight = chirality_weight
         if not math.isfinite(smooth_lddt_weight) or smooth_lddt_weight < 0:
             raise ValueError('smooth_lddt_weight must be finite and nonnegative')
         if min(lddt_cutoff_angstrom, lddt_temperature_angstrom) <= 0:
@@ -59,6 +65,15 @@ class StructureLoss:
         loss = ((1 - score) * valid).sum((-1, -2)) / count.clamp_min(1)
         return loss
 
+    def _local_geometry(self, prediction, clean, mask, weights, batch, terms):
+        if not (self.bond_weight or self.chirality_weight):
+            return 0.
+        if batch is None:
+            raise ValueError('Backbone losses require a batch with chain and residue indices')
+        bond, chirality = backbone_losses(prediction, clean, mask, batch, weights)
+        terms.update(endpoint_bond=bond.detach(), endpoint_chirality=chirality.detach())
+        return self.bond_weight * bond + self.chirality_weight * chirality
+
     @torch.no_grad()
     def _balance(self, transport_error, endpoint_error, mask, weights, normalization, head_features,
                  output_scale, synchronize):
@@ -68,7 +83,7 @@ class StructureLoss:
         and centering. Both targets (including the Kabsch fit) are stopped. Thus
         dL/dW is a masked, centered residual/hidden-state outer product. This
         works in no-grad validation and avoids autograd.grad through DDP/JVP.
-        lDDT is kept outside this two-term balance.
+        lDDT and local geometry are kept outside this two-term balance.
         """
         if head_features is None:
             raise ValueError('BM gradient balancing requires final-layer features')
@@ -94,7 +109,7 @@ class StructureLoss:
         return factors, norms
 
     def beckmann(self, transport_prediction, stopped_target, endpoint_prediction, clean, mask, weights=None,
-                 head_features=None, output_scale=1., synchronize_balance=False):
+                 head_features=None, output_scale=1., synchronize_balance=False, batch=None):
         # BM supplies sg(prediction + raw/projected JVP) in the prediction frame.
         # No additional Kabsch fit of that target, or reuse of the endpoint fit.
         stopped_target = stopped_target.detach()
@@ -118,9 +133,10 @@ class StructureLoss:
         transport_scale = 1. if self.bm_normalize_transport else self.coordinate_mse_weight
         total = (factors[0] * self.bm_transport_weight * transport_scale * transport
                  + factors[1] * self.bm_endpoint_weight * self.coordinate_mse_weight * endpoint + self.smooth_lddt_weight * smooth)
-        return total, terms
+        local = self._local_geometry(endpoint_prediction, clean, mask, weights, batch, terms)
+        return total + local, terms
 
-    def flow_matching(self, raw_prediction, prediction_type, xt, noise, clean, time, mask, weights=None):
+    def flow_matching(self, raw_prediction, prediction_type, xt, noise, clean, time, mask, weights=None, batch=None):
         estimate = xt + (1 - time[:, None, None]) * raw_prediction if prediction_type == 'velocity' else raw_prediction
         if not self.rigid_alignment and prediction_type == 'velocity':
             mse = masked_mse(raw_prediction, clean - noise, mask)
@@ -128,5 +144,6 @@ class StructureLoss:
             mse = self.coordinate_error(estimate, clean, mask) / ((1 - time).square() + 1e-5)
         flow = weighted_mean(mse, weights)
         smooth = weighted_mean(self.smooth_lddt(estimate, clean, mask), weights) if self.smooth_lddt_weight else flow * 0
-        return self.coordinate_mse_weight * flow + self.smooth_lddt_weight * smooth, {
-            'fm_time_weighted_mse': flow.detach(), 'endpoint_smooth_lddt': smooth.detach()}
+        terms = {'fm_time_weighted_mse': flow.detach(), 'endpoint_smooth_lddt': smooth.detach()}
+        local = self._local_geometry(estimate, clean, mask, weights, batch, terms)
+        return self.coordinate_mse_weight * flow + self.smooth_lddt_weight * smooth + local, terms

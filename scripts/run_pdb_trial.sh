@@ -45,7 +45,7 @@ run_stage() {
       "$PYTHON" -m scripts.prepare_dataset "${args[@]}"
       ;;
     split)
-      args=(--manifest "${DATA_ROOT}/prepared/manifest.jsonl" --val-fraction 0.02 --min-val 5
+      args=(--manifest "${DATA_ROOT}/prepared/manifest.jsonl" --val-fraction 0.02 --min-val 5 --test-fraction "${TEST_FRACTION:-0.02}"
             --workers "${SPLIT_WORKERS:-$WORKERS}")
       if [[ -n "${CLUSTERS:-}" ]]; then
         args+=(--clusters "$CLUSTERS")

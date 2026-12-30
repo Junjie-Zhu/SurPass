@@ -40,6 +40,8 @@ def run(config):
     if config.get('attention_backend') is not None:
         model_options['attention_backend'] = config.attention_backend
     model = SurPass(**model_options).to(device).eval()
+    if not config.use_ema and "model" not in checkpoint:
+        raise ValueError("EMA-only checkpoint. Set use_ema=true or use last.pt for online weights")
     model.load_state_dict(checkpoint["ema"] if config.use_ema else checkpoint["model"])
     method = build_generative(recipe["generative"])
     steps = config.steps if config.steps is not None else (1 if recipe["generative"]["name"] == "beckmann" else 100)

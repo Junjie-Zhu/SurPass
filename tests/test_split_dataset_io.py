@@ -33,7 +33,7 @@ def test_split_does_not_resolve_each_structure_or_repeated_output(tmp_path, monk
     monkeypatch.setattr('src.data.clustering.np.load', lambda *args, **kwargs: pytest.fail('opened cache'))
     splitter.main(['--manifest', str(manifest), '--output', str(output)])
     assert calls == [manifest.parent, output]
-    exported = [json.loads(line) for name in ['train', 'val']
+    exported = [json.loads(line) for name in ['train', 'val', 'test']
                 for line in (output / f'{name}.jsonl').read_text().splitlines()]
     assert len(exported) == len(rows)
     for row in exported:
@@ -69,7 +69,7 @@ def test_npz_sequences_read_once_without_other_arrays_across_manifests(tmp_path,
     splitter.main(['--manifest', str(manifests[0]), '--additional-manifest', str(manifests[1]),
                    '--output', str(output), '--workers', str(workers)])
     assert members == ['sequences'] * 4
-    exported = [json.loads(line) for name in ['train', 'val']
+    exported = [json.loads(line) for name in ['train', 'val', 'test']
                 for line in (output / f'{name}.jsonl').read_text().splitlines()]
     assert {row['id'] for row in exported} == {'one0', 'one1', 'two0', 'two1'}
     for row in exported:
@@ -103,7 +103,7 @@ def test_sequence_reads_are_bounded_concurrent_and_keep_deterministic_splits(tmp
         splitter.main(['--manifest', str(manifest), '--output', str(tmp_path / str(workers)),
                        '--workers', str(workers)])
     assert 1 < maximum <= 3
-    for name in ['train.jsonl', 'val.jsonl', 'sequences.fasta', 'chain_map.jsonl', 'split_summary.json']:
+    for name in ['train.jsonl', 'val.jsonl', 'test.jsonl', 'test.fasta', 'sequences.fasta', 'chain_map.jsonl', 'split_summary.json']:
         assert (tmp_path / '1' / name).read_bytes() == (tmp_path / '3' / name).read_bytes()
 
 
@@ -116,11 +116,11 @@ def test_rebasing_preserves_symlink_dotdot_targets(tmp_path, absolute):
     (root / 'alias').symlink_to(nested, target_is_directory=True)
     np.savez(tmp_path / 'actual' / 'a.npz', sequences=['ACDE'])
     path = Path('alias/../a.npz')
-    rows = [dict(id='a', path=str(root / path if absolute else path)), dict(id='b', sequences=['GHIK'])]
+    rows = [dict(id='a', path=str(root / path if absolute else path)), dict(id='b', sequences=['GHIK']), dict(id='c', sequences=['LMNP'])]
     manifest = write_manifest(root, rows)
     output = tmp_path / 'output'
     splitter.main(['--manifest', str(manifest), '--output', str(output)])
-    exported = [json.loads(line) for name in ['train', 'val']
+    exported = [json.loads(line) for name in ['train', 'val', 'test']
                 for line in (output / f'{name}.jsonl').read_text().splitlines()]
     row = next(row for row in exported if row['id'] == 'a')
     assert (output / row['path']).samefile(tmp_path / 'actual' / 'a.npz')

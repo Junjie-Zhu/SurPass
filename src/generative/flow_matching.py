@@ -32,7 +32,7 @@ class FlowMatching:
         xt = (1 - time[:, None, None]) * noise + time[:, None, None] * clean
         prediction = model(batch, xt, time)
         return self.structure_loss.flow_matching(prediction, self.prediction, xt, noise, clean, time, mask,
-                                                 batch.get('structure_weight'))
+                                                 batch.get('structure_weight'), batch=batch)
 
     @torch.no_grad()
     def sample(self, model, features, steps=100, generator=None):

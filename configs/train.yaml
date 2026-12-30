@@ -21,8 +21,11 @@ data:
   sampling: auto  # Cluster-first for split manifests; legacy unannotated manifests use uniform records.
   source_weights: {}  # Optional masses per source_kind; uses replacement when set.
   crop_size: 256
+  crop_policy: interface_sequential_v2
+  sequential_min_residues: 32  # Pad rather than starting another smaller fragment.
+  interface_cutoff_angstrom: 8.0  # Deterministic densest inter-chain Cα site.
   spatial_probability: 0.5
-  center_jitter: 0.5
+  center_jitter: 0.5  # Only monomer/no-interface fallback; interface centers have no jitter.
   num_workers: 6
 
 model:
@@ -45,11 +48,15 @@ model:
   chain_gated: false  # Ordinary gated self-attention over all residues, any chain count.
   attention_backend: auto  # CUDA: Flex if supported, otherwise SDPA; CPU/BM loss/JVP: explicit.
 
-# The first PDB trial has exactly the three named terms described in docs/pdb_trial.md.
+# See docs/pdb_trial.md for the loss formulas and ablations.
 losses:
   rigid_alignment: true
   smooth_lddt_weight: 1.0
-  coordinate_mse_weight: 0.01  # Å^-2; preserves the previous MSE/lDDT balance.
+  # Scales BM endpoint and raw transport MSE, or FM time-weighted MSE.
+  # Normalized BM transport, smooth lDDT and local geometry bypass this factor.
+  coordinate_mse_weight: 0.01  # Å^-2
+  bond_weight: 0.1  # Å^-1, smooth L1 against observed adjacent Cα distances
+  chirality_weight: 0.2  # Squared error of signed normalized triple products
   lddt_cutoff_angstrom: 15.0
   lddt_temperature_angstrom: 1.0
   bm_transport_weight: 1.0
@@ -69,6 +76,7 @@ train:
   ema_decay: 0.999
   checkpoint_every: 1
   validation_samples: 5
+  validation_max_residues: 512  # Full sequence budget; select whole chains, never residue fragments.
   validation_sample_steps: null  # BM: one evaluation; FM: 100 Euler steps.
 
 optimizer:

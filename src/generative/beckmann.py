@@ -9,7 +9,7 @@ Optional output-JVP rigid-motion removal changes the stopped target only.
 
 import torch
 
-from src.generative.common import center, gaussian_like
+from src.generative.common import cache_sequence, center, gaussian_like
 from src.model.attention import exact_attention
 from src.losses.structure import StructureLoss
 from src.losses.coordinates import masked_mse, weighted_mean
@@ -96,15 +96,21 @@ class BeckmannMap:
             transport_prediction, target, endpoint_prediction, clean, mask, batch.get('structure_weight'),
             head_features=head_features[0] if head_features else None,
             output_scale=core.coordinate_scale_angstrom if head_features else 1.,
-            synchronize_balance=core.training and torch.is_grad_enabled())
+            batch=batch, synchronize_balance=core.training and torch.is_grad_enabled())
         return loss, {**terms, **projection_terms}
 
     @torch.no_grad()
     def sample(self, model, features, steps=1, generator=None):
-        if steps != 1:
-            raise ValueError("A Beckmann map uses exactly one network evaluation; set inference steps=1")
+        if type(steps) is not int or steps < 1:
+            raise ValueError("Beckmann steps must be a positive integer")
+        if steps > 1:
+            features = cache_sequence(model, features)
         mask = features["mask"]
         prototype = torch.zeros((*mask.shape, 3), device=mask.device)
         noise = gaussian_like(prototype, mask, self.noise_scale_angstrom, generator)
         anchor = torch.full((len(mask),), self.read_anchor, device=mask.device)
-        return center(model(features, noise, anchor), mask)
+        # Experimental fixed-anchor refinement, with no additional noise.
+        coords = noise
+        for _ in range(steps):
+            coords = center(model(features, coords, anchor), mask)
+        return coords

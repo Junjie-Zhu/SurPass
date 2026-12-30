@@ -72,9 +72,12 @@ def probe_worker(payload):
             ema.update(model)
         with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=mixed):
             method.loss(ema.model, batch)
-            # Training exports validation samples one at a time.
-            single = {k: v[:1] for k, v in batch.items()}
-            method.sample(ema.model, single, steps=1 if config.generative.name == 'beckmann' else 2)
+            # Previews use full chains and can be longer than a training crop.
+            if config.train.get('validation_samples', 5) > 0:
+                generation_config = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
+                generation_config.data.crop_size = config.train.get('validation_max_residues', 512)
+                single = synthetic_batch(generation_config, 1, device)
+                method.sample(ema.model, single, steps=1 if config.generative.name == 'beckmann' else 2)
         torch.cuda.synchronize(device)
         peak = torch.cuda.max_memory_reserved(device)
         return {'fits': peak <= budget, 'peak_reserved_bytes': peak,

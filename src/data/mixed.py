@@ -36,6 +36,15 @@ class MixedDataset(Dataset):
         for part in self.parts:
             part.set_epoch(epoch)
 
+    def generation_sample(self, index, max_residues=512):
+        part, row = self.rows[index]
+        record = part.records[row]
+        negative = any(label.get('label') == 0 for label in record.get('interactions', []))
+        weight = float(record.get('structure_weight', float(bool(record.get('path')) and not negative)))
+        if not record.get('path') or weight <= 0:
+            return None
+        return part.generation_sample(row, max_residues)
+
     def __getitem__(self, index):
         part, row = self.rows[index]
         record = part.records[row]

@@ -107,7 +107,8 @@ def test_npy_cache_prepare_split_reuse_and_train_rotation(tmp_path, monkeypatch)
     assert 'best' not in checkpoint and not (tmp_path / 'run' / 'best.pt').exists()
     assert len(list((tmp_path / 'run' / 'validation_samples' / 'epoch_0001').glob('*.cif'))) == 10
     metrics = json.loads((tmp_path / 'run' / 'metrics.jsonl').read_text())
-    assert set(metrics['train_terms']) == {'bm_transport_mse', 'bm_endpoint_aligned_mse', 'endpoint_smooth_lddt'}
+    assert set(metrics['train_terms']) == {'bm_transport_mse', 'bm_endpoint_aligned_mse', 'endpoint_smooth_lddt',
+                                          'endpoint_bond', 'endpoint_chirality'}
 
 
 def test_gated_self_attention_accepts_many_chains():

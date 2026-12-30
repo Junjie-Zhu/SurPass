@@ -110,8 +110,22 @@ def test_beckmann_sampling_one_call_and_no_integration(tiny_model, batch):
     BeckmannMap().sample(tiny_model, batch)
     hook.remove()
     assert len(calls) == 1
-    with pytest.raises(ValueError, match="exactly one"):
-        BeckmannMap().sample(tiny_model, batch, steps=2)
+    with pytest.raises(ValueError, match="positive integer"):
+        BeckmannMap().sample(tiny_model, batch, steps=0)
+
+
+@pytest.mark.parametrize("steps", [2, 4])
+def test_beckmann_refinement_reuses_prediction(batch, steps):
+    calls = []
+
+    def model(features, coords, anchor):
+        calls.append(coords)
+        torch.testing.assert_close(anchor, torch.full_like(anchor, .9))
+        return coords / 2
+
+    prediction = BeckmannMap().sample(model, batch, steps=steps)
+    assert len(calls) == steps
+    torch.testing.assert_close(prediction, calls[0] / 2**steps)
 
 
 def test_plm_condition_is_required_and_learned(batch):
