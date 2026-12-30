@@ -8,7 +8,7 @@ import torch.distributed as dist
 from omegaconf import OmegaConf
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, Subset
-from tqdm.auto import tqdm
+from src.utils.progress import tqdm
 
 from src.data.collate import collate_samples
 from src.data.cropping import CROP_POLICY
@@ -199,7 +199,8 @@ def _run(config, tracker):
         components, train_terms = {}, {}
         label_counts = torch.zeros(len(supervision), dtype=torch.long, device=device)
         optimizer.zero_grad(set_to_none=True)
-        progress = tqdm(loader, desc=f"Epoch {epoch + 1}/{config.train.epochs}", disable=rank != 0)
+        progress = tqdm(loader, desc=f"Epoch {epoch + 1}/{config.train.epochs}", disable=rank != 0,
+                        dynamic_ncols=True)
         for index, batch in enumerate(progress):
             batch = to_device(batch, device)
             update = (index + 1) % accumulate == 0 or index + 1 == len(loader)
@@ -230,9 +231,8 @@ def _run(config, tracker):
                     train_terms[key] = train_terms.get(key, 0) + value.detach().double() * len(batch['mask'])
             for position, key in enumerate(supervision):
                 label_counts[position] += components.get('labels_' + key.removesuffix('_labels'), 0)
-            if rank == 0:
-                progress.set_postfix(loss=f"{loss.item():.4f}", **{k: f"{v.item():.4f}" for k, v in components.items()
-                                                                 if not k.startswith('labels_')})
+            if not progress.disable:
+                progress.set_postfix_str(f"loss={loss.item():.4g}", refresh=False)
         if world_size > 1:
             dist.all_reduce(totals)
             dist.all_reduce(label_counts)

@@ -12,7 +12,7 @@ import re
 
 import numpy as np
 import torch
-from tqdm.auto import tqdm
+from src.utils.progress import tqdm
 
 from src.data.msa import file_digest, msa_path, read_a3m
 from src.data.sequence import clean_sequence, read_fasta, sequence_key

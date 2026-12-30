@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from tqdm.auto import tqdm
+from src.utils.progress import tqdm
 
 from src.data.sequence import sequence_key
 from src.data.cache import save_structure, load_structure

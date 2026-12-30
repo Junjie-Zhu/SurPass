@@ -34,6 +34,9 @@ chirality losses on the predicted clean structure. See the [loss formulas](docs/
 Set `losses.bond_weight=0 losses.chirality_weight=0` for the previous objective.
 Ordinary gated self-attention replaces the separate intra/
 inter-chain branches for this trial. Annotation/confidence losses are disabled.
+The live training bar shows only the current batch loss alongside progress and ETA.
+SurPass hides progress bars under Slurm. Epoch summaries and full loss breakdowns
+remain available in the job log and `metrics.jsonl`.
 Each checkpoint round saves five fixed-seed validation GT/generated pairs and
 periodic/latest checkpoints; no loss-selected best model is written.
 

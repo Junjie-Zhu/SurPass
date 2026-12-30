@@ -17,7 +17,7 @@ import sys
 import time
 import warnings
 
-from tqdm.auto import tqdm
+from src.utils.progress import tqdm
 
 GIB = 1024 ** 3
 STRUCTURE_SUFFIXES = ('.pdb', '.ent', '.cif', '.mmcif', '.pdb.gz', '.ent.gz', '.cif.gz', '.mmcif.gz')

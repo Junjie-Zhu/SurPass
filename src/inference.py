@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 import numpy as np
-from tqdm.auto import tqdm
+from src.utils.progress import tqdm
 
 from src.data.collate import collate_samples
 from src.data.dataset import inference_features

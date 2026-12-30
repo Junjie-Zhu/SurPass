@@ -12,7 +12,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from tqdm.auto import tqdm
+from src.utils.progress import tqdm
 
 from src.data.sequence import sequence_key
 from src.data.clustering import annotate_record, read_clusters, record_sequences

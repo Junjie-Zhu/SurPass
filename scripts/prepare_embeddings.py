@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from tqdm.auto import tqdm
+from src.utils.progress import tqdm
 
 from src.data.sequence import read_fasta, sequence_key
 

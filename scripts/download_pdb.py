@@ -24,7 +24,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import uuid
 
-from tqdm.auto import tqdm
+from src.utils.progress import tqdm
 
 from src.data.quality import DEFAULT_MAX_ENTRY_RESIDUES, DEFAULT_MAX_ENTRY_ATOMS
 
